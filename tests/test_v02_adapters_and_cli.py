@@ -1,21 +1,31 @@
-"""Tests for v0.2 adapters and CLI (S30: binary drain, observed/resumable aria2c, container control)."""
+"""Tests for v0.2 adapters and CLI (S30: binary drain, observed/resumable aria2c, container control; S31: CLI E2E)."""
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
+import re
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
+from torrent_quarantine import cli
 from torrent_quarantine.adapters import (
     DL_FETCH_CONTAINER_PREFIX,
     DL_META_CONTAINER_PREFIX,
     DOWNLOADER_TMPFS_RUN,
     DOWNLOADER_TMPFS_TMP,
     NETGUARD_CONTAINER_PREFIX,
+    FileJobStateStore,
     PodmanAria2Adapter,
     PodmanContainerController,
     SubprocessProcess,
@@ -24,7 +34,9 @@ from torrent_quarantine.adapters import (
     build_aria2_download_argv,
     build_aria2_resume_argv,
 )
+from torrent_quarantine.domain import EBML_MAGIC, SCHEMA_VERSION, bencode
 from torrent_quarantine.domain.errors import ContainerRuntimeError, JobPausedError
+from torrent_quarantine.domain.job_state import JobStage, JobState, PolicySnapshot
 from torrent_quarantine.domain.models import DEFAULT_DOWNLOADER_IMAGE, NetguardHandle, PolicyConfig, ProcessResult
 from torrent_quarantine.domain.progress import DownloadProgressSample, parse_aria2_progress_tail
 from torrent_quarantine.ports.runtime import ContainerControlPort, DownloaderRuntimePort, ObservableDownloaderPort
@@ -508,6 +520,404 @@ class TestStage1bObservedAndContainerControlS30Part2(unittest.TestCase):
         with self.assertRaises(ContainerRuntimeError) as ctx:
             controller.stop_job_containers("bad;id")
         self.assertEqual(ctx.exception.code, "downloader_invalid_identifier")
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_VALID_MKV_BYTES = EBML_MAGIC + b"\x9f\x42\x86\x81\x01FAKE_MATROSKA_PAYLOAD"
+_CLEAN_SRT_BYTES = b"1\n00:00:00,000 --> 00:00:01,500\nHello world\n"
+
+
+def _make_sample_torrent() -> tuple[bytes, str]:
+    info: dict[bytes, Any] = {
+        b"files": [
+            {b"length": len(_VALID_MKV_BYTES), b"path": [b"movie.mkv"]},
+            {b"length": len(_CLEAN_SRT_BYTES), b"path": [b"movie.srt"]},
+        ],
+        b"name": b"SampleRelease",
+        b"piece length": 16384,
+        b"pieces": b"\x00" * 20,
+    }
+    raw_info = bencode(info)
+    btih = hashlib.sha1(raw_info).hexdigest()
+    return bencode({b"announce": b"https://tracker.example/announce", b"info": info}), btih
+
+
+class _StepClock:
+    def __init__(self) -> None:
+        self._mono = 10.0
+
+    def now_utc(self) -> datetime:
+        return datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+    def monotonic(self) -> float:
+        self._mono += 10.0
+        return self._mono
+
+    def sleep(self, seconds: float) -> None:
+        self._mono += seconds
+
+
+class _SeqIdGen:
+    def __init__(self) -> None:
+        self._n = 0
+
+    def new_job_id(self) -> str:
+        self._n += 1
+        return f"tq-{self._n:012x}"
+
+
+class _CliFakeNetguard:
+    def __init__(self) -> None:
+        self.stopped: list[str] = []
+
+    def start_netguard(self, job_id: str, policy: PolicyConfig) -> NetguardHandle:
+        del policy
+        return NetguardHandle(container_name=f"{NETGUARD_CONTAINER_PREFIX}{job_id}", job_id=job_id)
+
+    def verify_netguard_ready(self, handle: NetguardHandle, timeout_s: float) -> None:
+        del handle, timeout_s
+
+    def stop_netguard(self, handle: NetguardHandle) -> None:
+        self.stopped.append(handle.container_name)
+
+    def probe_netguard_isolation(
+        self,
+        handle: NetguardHandle,
+        blocked_targets: Sequence[tuple[str, int]],
+        allowed_target: tuple[str, int],
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        del handle, blocked_targets, allowed_target, timeout_s
+        return {"ok": True}
+
+
+class _CliFakeContainerControl:
+    def __init__(self) -> None:
+        self.stopped_jobs: list[str] = []
+
+    def stop_job_containers(self, job_id: str, *, timeout_s: int = 5) -> list[str]:
+        del timeout_s
+        self.stopped_jobs.append(job_id)
+        return [f"{DL_FETCH_CONTAINER_PREFIX}{job_id}", f"{NETGUARD_CONTAINER_PREFIX}{job_id}"]
+
+
+class _CliFakeObservableDownloader:
+    def __init__(self, torrent_bytes: bytes, *, raise_sigterm: bool = False) -> None:
+        self._torrent_bytes = torrent_bytes
+        self.raise_sigterm = raise_sigterm
+        self.resume_flags: list[bool] = []
+
+    def build_images(self, repo_root: Path) -> list[str]:
+        del repo_root
+        return []
+
+    def fetch_metadata(
+        self, job_id: str, canonical_magnet: str, meta_dir: Path, netguard: NetguardHandle, policy: PolicyConfig
+    ) -> None:
+        del job_id, canonical_magnet, netguard, policy
+        (meta_dir / "meta.torrent").write_bytes(self._torrent_bytes)
+
+    def download_selected(
+        self,
+        job_id: str,
+        minimal_torrent: Path,
+        selected_indices: tuple[int, ...],
+        dl_dir: Path,
+        netguard: NetguardHandle,
+        policy: PolicyConfig,
+    ) -> None:
+        del job_id, minimal_torrent, selected_indices, netguard, policy
+        rel = dl_dir / "SampleRelease"
+        rel.mkdir(parents=True, exist_ok=True)
+        (rel / "movie.mkv").write_bytes(_VALID_MKV_BYTES)
+        (rel / "movie.srt").write_bytes(_CLEAN_SRT_BYTES)
+
+    def download_selected_observed(
+        self,
+        job_id: str,
+        minimal_torrent: Path,
+        selected_indices: tuple[int, ...],
+        dl_dir: Path,
+        netguard: NetguardHandle,
+        policy: PolicyConfig,
+        *,
+        expected_total_bytes: int | None = None,
+        resume: bool = False,
+        on_progress: Callable[[DownloadProgressSample], None] | None = None,
+        should_pause: Callable[[], bool] | None = None,
+    ) -> None:
+        del minimal_torrent, selected_indices, netguard, policy, should_pause
+        self.resume_flags.append(resume)
+        if on_progress is not None:
+            on_progress(
+                DownloadProgressSample(
+                    downloaded_bytes=16,
+                    total_bytes=expected_total_bytes,
+                    percent=50.0,
+                    speed_bps=1024,
+                    eta_seconds=1,
+                    peers=3,
+                    seeders=2,
+                    source="aria2",
+                )
+            )
+        if self.raise_sigterm:
+            signal.raise_signal(signal.SIGTERM)
+        rel = dl_dir / "SampleRelease"
+        rel.mkdir(parents=True, exist_ok=True)
+        (rel / "movie.mkv").write_bytes(_VALID_MKV_BYTES)
+        (rel / "movie.srt").write_bytes(_CLEAN_SRT_BYTES)
+
+
+class _CliFakeSandbox:
+    def run_stage2(
+        self,
+        job_id: str,
+        stage_dir: Path,
+        policy_toml: Path,
+        state_dir: Path,
+        args: Sequence[str],
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        del policy_toml, state_dir, timeout_s
+        mode = args[args.index("--mode") + 1]
+        manifest = json.loads((stage_dir / "manifest.json").read_text(encoding="utf-8"))
+        files_out: dict[str, Any] = {}
+        if mode == "remux":
+            for name in manifest["files"]:
+                (stage_dir / "staging" / name).write_bytes(_VALID_MKV_BYTES)
+                files_out[name] = {"ok": True, "stripped_streams": [], "converted_subtitles": [], "decode_probes": [0.0]}
+            return {"schema_version": SCHEMA_VERSION, "job_id": job_id, "mode": "remux", "ok": True, "files": files_out}
+        for name in manifest["files"]:
+            files_out[name] = {"ok": True, "duration_seconds": 1.0, "stream_count": 2, "chapter_count": 0}
+        return {"schema_version": SCHEMA_VERSION, "job_id": job_id, "mode": "audit", "ok": True, "files": files_out}
+
+
+class TestCliV02EndToEndS31(unittest.TestCase):
+    """S31: CLI --progress, pure stdout JSON, status/pause/resume/cancel, SIGTERM auto-pause, and README v0.2."""
+
+    def test_fetch_and_verify_local_progress_json_pure_stdout_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_fetch, out_local, src_dir, work_root = root / "out-f", root / "out-l", root / "src", root / "work"
+            src_dir.mkdir()
+            (src_dir / "movie.mkv").write_bytes(_VALID_MKV_BYTES)
+            (src_dir / "movie.srt").write_bytes(_CLEAN_SRT_BYTES)
+            torrent_bytes, btih = _make_sample_torrent()
+            magnet = f"magnet:?xt=urn:btih:{btih}&tr=https://tracker.example/announce"
+
+            # Missing work_root -> status exits 0 with empty list.
+            s_out, s_err = io.StringIO(), io.StringIO()
+            rc_empty = cli.main(["status", "--work-root", str(work_root), "--json"], stdout=s_out, stderr=s_err)
+            self.assertEqual(rc_empty, 0)
+            self.assertEqual(json.loads(s_out.getvalue())["data"]["jobs"], [])
+
+            id_gen = _SeqIdGen()
+            f_out, f_err = io.StringIO(), io.StringIO()
+            rc_f = cli.main(
+                ["fetch", magnet, "--output-dir", str(out_fetch), "--work-root", str(work_root), "--progress", "--json"],
+                network_plane=_CliFakeNetguard(),
+                downloader=_CliFakeObservableDownloader(torrent_bytes),
+                sandbox=_CliFakeSandbox(),
+                clock=_StepClock(),
+                id_generator=id_gen,
+                stdout=f_out,
+                stderr=f_err,
+            )
+            self.assertEqual(rc_f, 0, msg=f_out.getvalue() + f_err.getvalue())
+            f_payload = json.loads(f_out.getvalue())
+            self.assertTrue(f_payload["ok"])
+            self.assertEqual(f_payload["command"], "fetch")
+            fetch_job_id = f_payload["data"]["job_id"]
+            self.assertIn("[1a metadata]", f_err.getvalue())
+            self.assertIn("[1b download]", f_err.getvalue())
+            self.assertIn("[done]", f_err.getvalue())
+            self.assertTrue((work_root / "history" / f"{fetch_job_id}.json").is_file())
+
+            l_out, l_err = io.StringIO(), io.StringIO()
+            rc_l = cli.main(
+                ["verify-local", str(src_dir), "--output-dir", str(out_local), "--work-root", str(work_root), "--progress", "--json"],
+                sandbox=_CliFakeSandbox(),
+                clock=_StepClock(),
+                id_generator=id_gen,
+                stdout=l_out,
+                stderr=l_err,
+            )
+            self.assertEqual(rc_l, 0, msg=l_out.getvalue() + l_err.getvalue())
+            l_payload = json.loads(l_out.getvalue())
+            self.assertTrue(l_payload["ok"])
+            self.assertEqual(l_payload["command"], "verify-local")
+            local_job_id = l_payload["data"]["job_id"]
+            self.assertIn("[2a remux]", l_err.getvalue())
+            self.assertIn("[done]", l_err.getvalue())
+            self.assertTrue((work_root / "history" / f"{local_job_id}.json").is_file())
+
+            # status lists both completed history entries and --job fetches a single entry.
+            st_out, st_err = io.StringIO(), io.StringIO()
+            self.assertEqual(cli.main(["status", "--all", "--work-root", str(work_root), "--json"], stdout=st_out, stderr=st_err), 0)
+            st_payload = json.loads(st_out.getvalue())
+            self.assertEqual({j["job_id"] for j in st_payload["data"]["jobs"]}, {fetch_job_id, local_job_id})
+
+            one_out, one_err = io.StringIO(), io.StringIO()
+            self.assertEqual(cli.main(["status", "--job", fetch_job_id, "--work-root", str(work_root), "--json"], stdout=one_out, stderr=one_err), 0)
+            one_data = json.loads(one_out.getvalue())["data"]
+            self.assertEqual(one_data["stage"], "completed")
+            self.assertEqual(one_data["source"], "history")
+
+            miss_out, miss_err = io.StringIO(), io.StringIO()
+            self.assertEqual(cli.main(["status", "--job", "tq-missing00001", "--work-root", str(work_root), "--json"], stdout=miss_out, stderr=miss_err), 2)
+            self.assertEqual(json.loads(miss_out.getvalue())["error"]["code"], "job_not_found")
+
+    def test_sigterm_auto_pause_exits_2_job_paused_restores_handler_and_resumes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir, work_root = root / "out", root / "work"
+            torrent_bytes, btih = _make_sample_torrent()
+            magnet = f"magnet:?xt=urn:btih:{btih}&tr=https://tracker.example/announce"
+            prev_handler = signal.getsignal(signal.SIGTERM)
+
+            f_out, f_err = io.StringIO(), io.StringIO()
+            rc_pause = cli.main(
+                ["fetch", magnet, "--output-dir", str(out_dir), "--work-root", str(work_root), "--progress", "--json"],
+                network_plane=_CliFakeNetguard(),
+                downloader=_CliFakeObservableDownloader(torrent_bytes, raise_sigterm=True),
+                sandbox=_CliFakeSandbox(),
+                clock=_StepClock(),
+                id_generator=_SeqIdGen(),
+                stdout=f_out,
+                stderr=f_err,
+            )
+            self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+            self.assertEqual(rc_pause, 2)
+            paused_payload = json.loads(f_out.getvalue())
+            self.assertFalse(paused_payload["ok"])
+            self.assertEqual(paused_payload["command"], "fetch")
+            self.assertEqual(paused_payload["error"]["code"], "job_paused")
+            job_id = paused_payload["error"]["details"]["job_id"]
+            self.assertTrue(paused_payload["error"]["details"]["resumable"])
+            self.assertIn("[paused]", f_err.getvalue())
+
+            # status shows paused & resumable; pause is idempotent.
+            st_out, st_err = io.StringIO(), io.StringIO()
+            self.assertEqual(cli.main(["status", "--job", job_id, "--work-root", str(work_root), "--json"], stdout=st_out, stderr=st_err), 0)
+            st_data = json.loads(st_out.getvalue())["data"]
+            self.assertEqual(st_data["stage"], "paused")
+            self.assertTrue(st_data["effective_resumable"])
+
+            p_out, p_err = io.StringIO(), io.StringIO()
+            cc = _CliFakeContainerControl()
+            self.assertEqual(
+                cli.main(["pause", job_id, "--work-root", str(work_root), "--json"], container_control=cc, clock=_StepClock(), stdout=p_out, stderr=p_err),
+                0,
+            )
+            self.assertTrue(json.loads(p_out.getvalue())["data"]["already_paused"])
+
+            # resume completes the paused job with --progress --json.
+            r_dl = _CliFakeObservableDownloader(torrent_bytes, raise_sigterm=False)
+            r_out, r_err = io.StringIO(), io.StringIO()
+            rc_res = cli.main(
+                ["resume", job_id, "--timeout", "1800", "--progress", "--work-root", str(work_root), "--json"],
+                network_plane=_CliFakeNetguard(),
+                downloader=r_dl,
+                sandbox=_CliFakeSandbox(),
+                container_control=cc,
+                clock=_StepClock(),
+                stdout=r_out,
+                stderr=r_err,
+            )
+            self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+            self.assertEqual(rc_res, 0, msg=r_out.getvalue() + r_err.getvalue())
+            res_payload = json.loads(r_out.getvalue())
+            self.assertTrue(res_payload["ok"])
+            self.assertEqual(res_payload["command"], "resume")
+            self.assertEqual(r_dl.resume_flags, [True])
+            self.assertIn("[1b download]", r_err.getvalue())
+            self.assertIn("[done]", r_err.getvalue())
+            self.assertTrue((out_dir / "movie.mkv").is_file())
+            self.assertTrue((work_root / "history" / f"{job_id}.json").is_file())
+
+    def test_pause_and_cancel_cli_envelopes_and_error_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, out_dir = root / "work", root / "out"
+            store = FileJobStateStore(work_root)
+            torrent_bytes, btih = _make_sample_torrent()
+            job_id = "tq-0123456789ab"
+            job_dir = store.job_dir(job_id)
+            (job_dir / "meta-clean").mkdir(parents=True)
+            (job_dir / "meta-clean" / "job.torrent").write_bytes(torrent_bytes)
+            (job_dir / "dl").mkdir()
+            store.write_active_state(
+                JobState(
+                    schema_version=SCHEMA_VERSION,
+                    job_id=job_id,
+                    mode="fetch",
+                    btih=btih,
+                    title="SampleRelease",
+                    stage=JobStage.DOWNLOADING,
+                    started_at_utc="2026-12-16T12:00:00+00:00",
+                    updated_at_utc="2026-12-16T12:01:00+00:00",
+                    output_dir=str(out_dir),
+                    policy_snapshot=PolicySnapshot.from_policy_config(PolicyConfig()),
+                    resumable=True,
+                )
+            )
+            cc = _CliFakeContainerControl()
+
+            p_out, p_err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                cli.main(["pause", job_id, "--work-root", str(work_root), "--json"], container_control=cc, clock=_StepClock(), stdout=p_out, stderr=p_err),
+                0,
+            )
+            p_data = json.loads(p_out.getvalue())["data"]
+            self.assertEqual(p_data["stage"], "paused")
+            self.assertFalse(p_data["already_paused"])
+            self.assertEqual(len(p_data["stopped_containers"]), 2)
+
+            c_out, c_err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                cli.main(["cancel", job_id, "--work-root", str(work_root), "--json"], container_control=cc, clock=_StepClock(), stdout=c_out, stderr=c_err),
+                0,
+            )
+            c_data = json.loads(c_out.getvalue())["data"]
+            self.assertEqual(c_data["stage"], "failed")
+            self.assertTrue(c_data["removed_job_dir"])
+            self.assertFalse(job_dir.exists())
+
+            # Terminal job fails closed on cancel, pause, and resume with exit 2.
+            for argv, expected_code in (
+                (["cancel", job_id, "--work-root", str(work_root), "--json"], "job_already_failed"),
+                (["pause", job_id, "--work-root", str(work_root), "--json"], "job_not_pausable"),
+                (["resume", job_id, "--work-root", str(work_root), "--json"], "job_not_resumable"),
+            ):
+                e_out, e_err = io.StringIO(), io.StringIO()
+                rc = cli.main(argv, container_control=cc, clock=_StepClock(), stdout=e_out, stderr=e_err)
+                self.assertEqual(rc, 2)
+                err_payload = json.loads(e_out.getvalue())
+                self.assertFalse(err_payload["ok"])
+                self.assertEqual(err_payload["error"]["code"], expected_code)
+
+    def test_readme_v02_cli_examples_parse_cleanly(self) -> None:
+        readme_text = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"/(?:home|Users)/[A-Za-z0-9._-]+", readme_text))
+        parser = cli.build_parser()
+        in_bash, commands, saw_progress = False, set(), False
+        for raw_line in readme_text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("```bash"):
+                in_bash = True
+                continue
+            if line.startswith("```"):
+                in_bash = False
+                continue
+            if in_bash and line.startswith("bin/torrent-quarantine "):
+                tokens = shlex.split(line)[1:]
+                ns = parser.parse_args(tokens)
+                commands.add(ns.command)
+                if getattr(ns, "progress", False):
+                    saw_progress = True
+        self.assertTrue({"status", "pause", "resume", "cancel"}.issubset(commands))
+        self.assertTrue(saw_progress)
 
 
 if __name__ == "__main__":

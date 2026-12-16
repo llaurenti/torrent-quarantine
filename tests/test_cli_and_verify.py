@@ -519,8 +519,11 @@ class TestVerifySuiteAndReadmeS21(unittest.TestCase):
                 ns = parser.parse_args(tokens[1:])
                 commands_parsed.append(ns.command)
 
-        self.assertGreaterEqual(len(commands_parsed), 5)
-        self.assertEqual(set(commands_parsed), {"build", "inspect-torrent", "verify-local", "fetch", "verify"})
+        self.assertGreaterEqual(len(commands_parsed), 9)
+        self.assertEqual(
+            set(commands_parsed),
+            {"build", "inspect-torrent", "verify-local", "fetch", "verify", "status", "pause", "resume", "cancel"},
+        )
 
 
 if __name__ == "__main__":

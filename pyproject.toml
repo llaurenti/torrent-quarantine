@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "torrent-quarantine"
-version = "0.1.0"
+version = "0.2.0"
 description = "Two-stage quarantined magnet downloader, MKV/SRT verifier, and lossless CDR remux pipeline on rootless Podman and agent-sandbox."
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }

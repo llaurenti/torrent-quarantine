@@ -6,14 +6,20 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TextIO
 
+from torrent_quarantine.adapters.aria2_control import PodmanContainerController
+from torrent_quarantine.adapters.progress_stderr import NullProgressReporter, StderrProgressRenderer
 from torrent_quarantine.adapters.runtime_aria2 import PodmanAria2Adapter
 from torrent_quarantine.adapters.runtime_netguard import PodmanNetguardAdapter
 from torrent_quarantine.adapters.sandbox_agent_cli import AgentSandboxCliAdapter
+from torrent_quarantine.adapters.state_store_fs import FileJobStateStore
 from torrent_quarantine.adapters.system_std import SubprocessRunner, SystemClock, UuidIdGenerator
 from torrent_quarantine.domain.errors import TorrentQuarantineError
 from torrent_quarantine.domain.models import (
@@ -24,8 +30,15 @@ from torrent_quarantine.domain.models import (
     SCHEMA_VERSION,
     PolicyConfig,
 )
-from torrent_quarantine.ports.runtime import DownloaderRuntimePort, NetworkPlanePort, SandboxVerifierPort
+from torrent_quarantine.ports.runtime import (
+    ContainerControlPort,
+    DownloaderRuntimePort,
+    NetworkPlanePort,
+    SandboxVerifierPort,
+)
+from torrent_quarantine.ports.state import JobStateStorePort, ProgressReporterPort
 from torrent_quarantine.ports.system import ClockPort, IdGeneratorPort
+from torrent_quarantine.services.job_control import cancel_job, get_job_status, list_jobs_status, pause_job, resume_job
 from torrent_quarantine.services.pipeline import fetch_magnet, inspect_torrent, verify_local
 from torrent_quarantine.services.verify_suite import run_verify_suite
 
@@ -111,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Stage 1b/Stage 2 timeout in seconds.")
     p_fetch.add_argument("--metadata-timeout", type=int, default=DEFAULT_METADATA_TIMEOUT_SECONDS, help="Stage 1a metadata timeout in seconds.")
     p_fetch.add_argument("--keep-quarantine-on-fail", action="store_true", help="Retain mode-0700 job_dir on failure for inspection.")
+    p_fetch.add_argument("--progress", action="store_true", help="Render live progress to stderr.")
     p_fetch.add_argument("--sandbox-bin", default=None, help="Explicit path or name of the agent-sandbox binary.")
     p_fetch.add_argument("--work-root", type=Path, default=None, help="Override quarantine job working directory root.")
     p_fetch.add_argument("--json", action="store_true", help="Emit structured JSON output.")
@@ -123,6 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_local.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES, help="Maximum number of local media files.")
     p_local.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Stage 2 timeout in seconds.")
     p_local.add_argument("--keep-quarantine-on-fail", action="store_true", help="Retain mode-0700 job_dir on failure for inspection.")
+    p_local.add_argument("--progress", action="store_true", help="Render live progress to stderr.")
     p_local.add_argument("--sandbox-bin", default=None, help="Explicit path or name of the agent-sandbox binary.")
     p_local.add_argument("--work-root", type=Path, default=None, help="Override quarantine job working directory root.")
     p_local.add_argument("--json", action="store_true", help="Emit structured JSON output.")
@@ -140,6 +155,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--live-magnet", default=None, help="Optional magnet:? URI for an additional live Stage 1 fetch probe.")
     p_verify.add_argument("--work-root", type=Path, default=None, help="Override temporary probe working directory root.")
     p_verify.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+
+    p_status = sub.add_parser("status", help="Inspect active, paused, and historical quarantine jobs read-only.")
+    p_status.add_argument("--job", dest="job_id", default=None, help="Show status for a single job ID.")
+    p_status.add_argument("--all", dest="include_all", action="store_true", help="Include all historical jobs (default cap: 20).")
+    p_status.add_argument("--work-root", type=Path, default=None, help="Override quarantine job working directory root.")
+    p_status.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+
+    p_pause = sub.add_parser("pause", help="Gracefully pause a Stage 1b download for later resume.")
+    p_pause.add_argument("job_id", help="Target job ID to pause.")
+    p_pause.add_argument("--work-root", type=Path, default=None, help="Override quarantine job working directory root.")
+    p_pause.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+
+    p_resume = sub.add_parser("resume", help="Re-verify and resume a paused or stale Stage 1b fetch job.")
+    p_resume.add_argument("job_id", help="Target job ID to resume.")
+    p_resume.add_argument("--timeout", type=int, default=None, help="Override Stage 1b/Stage 2 timeout in seconds.")
+    p_resume.add_argument("--progress", action="store_true", help="Render live progress to stderr.")
+    p_resume.add_argument("--keep-quarantine-on-fail", action="store_true", default=None, help="Retain mode-0700 job_dir on failure for inspection.")
+    p_resume.add_argument("--sandbox-bin", default=None, help="Explicit path or name of the agent-sandbox binary.")
+    p_resume.add_argument("--work-root", type=Path, default=None, help="Override quarantine job working directory root.")
+    p_resume.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+
+    p_cancel = sub.add_parser("cancel", help="Safely cancel a paused or stale job and remove its quarantine directory.")
+    p_cancel.add_argument("job_id", help="Target job ID to cancel.")
+    p_cancel.add_argument("--work-root", type=Path, default=None, help="Override quarantine job working directory root.")
+    p_cancel.add_argument("--json", action="store_true", help="Emit structured JSON output.")
 
     return parser
 
@@ -165,6 +205,31 @@ def _emit_json(stream: TextIO, payload: Mapping[str, Any]) -> None:
     stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
+@contextmanager
+def _sigterm_as_keyboard_interrupt() -> Iterator[None]:
+    """Translate SIGTERM to KeyboardInterrupt on the main thread during fetch/resume."""
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    previous = signal.getsignal(sigterm)
+    signal.signal(sigterm, _handle_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(sigterm, previous)
+
+
+def _format_status_line(item: Mapping[str, Any]) -> str:
+    stale = " (stale)" if item.get("stale") else ""
+    resumable = str(bool(item.get("effective_resumable", False))).lower()
+    return f"{item.get('job_id')}  {item.get('mode')}  {item.get('stage')}{stale}  resumable={resumable}\n"
+
+
 def _emit_human_success(stream: TextIO, command: str, data: Mapping[str, Any]) -> None:
     if command == "build":
         stream.write(f"built {len(data.get('images', []))} images: {', '.join(data.get('images', []))}\n")
@@ -173,15 +238,33 @@ def _emit_human_success(stream: TextIO, command: str, data: Mapping[str, Any]) -
             f"preflight ok: infohash={data.get('infohash_hex')} mkv={data.get('mkv_count')} "
             f"srt={data.get('srt_count')} total_bytes={data.get('selected_total_bytes')}\n"
         )
-    elif command in ("fetch", "verify-local"):
+    elif command in ("fetch", "verify-local", "resume"):
         promoted = data.get("promoted_paths", [])
         stream.write(f"{command} ok: job_id={data.get('job_id')} promoted={len(promoted)} report={data.get('report_path')}\n")
     elif command == "verify":
         stream.write(f"verify ok: {data.get('passed', 0)} passed, {data.get('failed', 0)} failed\n")
+    elif command == "status":
+        if "jobs" in data:
+            jobs = data["jobs"]
+            if not jobs:
+                stream.write("no jobs found\n")
+            else:
+                for item in jobs:
+                    stream.write(_format_status_line(item))
+                if data.get("history_truncated"):
+                    stream.write(f"... history truncated ({data.get('history_total')} total; pass --all to view all)\n")
+        else:
+            stream.write(_format_status_line(data))
+    elif command == "pause":
+        note = " (already paused)" if data.get("already_paused") else ""
+        stream.write(f"pause ok: job_id={data.get('job_id')} stage={data.get('stage')}{note}\n")
+    elif command == "cancel":
+        removed = str(bool(data.get("removed_job_dir"))).lower()
+        stream.write(f"cancel ok: job_id={data.get('job_id')} stage={data.get('stage')} removed_job_dir={removed}\n")
 
 
 def _detect_raw_command(argv: Sequence[str]) -> str:
-    known = {"build", "fetch", "verify-local", "inspect-torrent", "verify"}
+    known = {"build", "fetch", "verify-local", "inspect-torrent", "verify", "status", "pause", "resume", "cancel"}
     for token in argv:
         if token in known:
             return token
@@ -196,6 +279,9 @@ def main(
     sandbox: SandboxVerifierPort | None = None,
     clock: ClockPort | None = None,
     id_generator: IdGeneratorPort | None = None,
+    state_store: JobStateStorePort | None = None,
+    container_control: ContainerControlPort | None = None,
+    progress_reporter: ProgressReporterPort | None = None,
     repo_root: Path | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
@@ -233,6 +319,13 @@ def main(
     )
     eff_repo_root = default_repo_root() if repo_root is None else repo_root
     eff_work_root = getattr(ns, "work_root", None) or default_work_root(env)
+    eff_state_store: JobStateStorePort = FileJobStateStore(eff_work_root) if state_store is None else state_store
+    eff_container_control: ContainerControlPort = PodmanContainerController(runner) if container_control is None else container_control
+    eff_progress: ProgressReporterPort = (
+        progress_reporter
+        if progress_reporter is not None
+        else (StderrProgressRenderer(stream=err, clock=eff_clock) if bool(getattr(ns, "progress", False)) else NullProgressReporter())
+    )
 
     try:
         if command == "build":
@@ -244,17 +337,20 @@ def main(
             data = decision.to_dict()
         elif command == "fetch":
             policy = _policy_from_args(ns)
-            result = fetch_magnet(
-                ns.magnet_uri,
-                ns.output_dir,
-                work_root=eff_work_root,
-                network_plane=eff_net,
-                downloader=eff_dl,
-                sandbox=eff_sandbox,
-                clock=eff_clock,
-                id_generator=eff_id_gen,
-                policy=policy,
-            )
+            with _sigterm_as_keyboard_interrupt():
+                result = fetch_magnet(
+                    ns.magnet_uri,
+                    ns.output_dir,
+                    work_root=eff_work_root,
+                    network_plane=eff_net,
+                    downloader=eff_dl,
+                    sandbox=eff_sandbox,
+                    clock=eff_clock,
+                    id_generator=eff_id_gen,
+                    policy=policy,
+                    state_store=eff_state_store,
+                    progress_reporter=eff_progress,
+                )
             data = result.to_dict()
         elif command == "verify-local":
             policy = _policy_from_args(ns)
@@ -266,6 +362,8 @@ def main(
                 clock=eff_clock,
                 id_generator=eff_id_gen,
                 policy=policy,
+                state_store=eff_state_store,
+                progress_reporter=eff_progress,
             )
             data = result.to_dict()
         elif command == "verify":
@@ -288,6 +386,35 @@ def main(
                     details=suite_dict,
                 )
             data = suite_dict
+        elif command == "status":
+            if ns.job_id is not None:
+                data = get_job_status(eff_state_store, ns.job_id).to_dict()
+            else:
+                data = list_jobs_status(eff_state_store, include_all=bool(ns.include_all)).to_dict()
+        elif command == "pause":
+            data = pause_job(
+                ns.job_id, state_store=eff_state_store, container_control=eff_container_control, clock=eff_clock
+            ).to_dict()
+        elif command == "resume":
+            timeout_override = _require_positive_int(ns.timeout, "timeout") if ns.timeout is not None else None
+            with _sigterm_as_keyboard_interrupt():
+                result = resume_job(
+                    ns.job_id,
+                    state_store=eff_state_store,
+                    container_control=eff_container_control,
+                    network_plane=eff_net,
+                    downloader=eff_dl,
+                    sandbox=eff_sandbox,
+                    clock=eff_clock,
+                    progress_reporter=eff_progress,
+                    timeout_seconds=timeout_override,
+                    keep_quarantine_on_fail=ns.keep_quarantine_on_fail,
+                )
+            data = result.to_dict()
+        elif command == "cancel":
+            data = cancel_job(
+                ns.job_id, state_store=eff_state_store, container_control=eff_container_control, clock=eff_clock
+            ).to_dict()
         else:
             raise TorrentQuarantineError(f"unknown command: {command}", code="cli_usage_error")
     except TorrentQuarantineError as exc:
@@ -295,6 +422,13 @@ def main(
             _emit_json(out, {"schema_version": SCHEMA_VERSION, "ok": False, "command": command, "error": exc.to_dict()})
         else:
             err.write(f"error [{exc.code}]: {exc.message}\n")
+        return 2
+    except KeyboardInterrupt:
+        error_payload = {"code": "job_interrupted", "message": "job interrupted by signal", "details": {}}
+        if use_json:
+            _emit_json(out, {"schema_version": SCHEMA_VERSION, "ok": False, "command": command, "error": error_payload})
+        else:
+            err.write("error [job_interrupted]: job interrupted by signal\n")
         return 2
     except OSError as exc:
         error_payload = {"code": "io_error", "message": str(exc), "details": {}}
