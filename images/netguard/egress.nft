@@ -1,0 +1,23 @@
+flush ruleset
+
+table ip netguard {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        ip daddr 0.0.0.0/8 drop
+        ip daddr 10.0.0.0/8 drop
+        ip daddr 100.64.0.0/10 drop
+        ip daddr 127.0.0.0/8 drop
+        ip daddr 169.254.0.0/16 drop
+        ip daddr 172.16.0.0/12 drop
+        ip daddr 192.0.0.0/24 drop
+        ip daddr 192.88.99.0/24 drop
+        ip daddr 192.168.0.0/16 drop
+        ip daddr 198.18.0.0/15 drop
+        ip daddr 224.0.0.0/4 drop
+        ip daddr 240.0.0.0/4 drop
+    }
+
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+    }
+}
