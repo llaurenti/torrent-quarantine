@@ -2,7 +2,7 @@
 id = "dev-critic"
 name = "Torrent Quarantine Adversarial Critic"
 role = "Cross-model adversarial reviewer checking specs against CONSTITUTION.md"
-model_tier = "claude-sonnet-5-5-high"
+model_tier = "claude-opus-5-5-high"
 tags = ["torrent-quarantine", "critic"]
 
 [instructions]

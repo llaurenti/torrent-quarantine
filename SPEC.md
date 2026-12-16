@@ -1,314 +1,239 @@
-# `torrent-quarantine` v0.1 Specification
+# `torrent-quarantine` v0.2 Specification
 
-- **Canonical Path:** `docs/01-torrent-quarantine-v0.1-spec.md` (mirrored byte-for-byte to `SPEC.md` for worktree-local executor reads)
-- **Status:** Agreed v0.1 Specification (post-`dev-planner` draft + `dev-critic` adversarial revision)
-- **Governance:** [CONSTITUTION.md](../CONSTITUTION.md) Articles I–VI, enforced deterministically by `python3 scripts/check_invariants.py` with `[tool.invariants]` in `pyproject.toml`.
-- **Epistemic labels:** *verified* (directly observed in repo files or host command output), *inferred* (deduced from verified contracts/Linux/Podman semantics), or *assumed* (external runtime detail to be proven by live probes `Q1..Q5`).
+- **Canonical Path:** `docs/02-torrent-quarantine-v0.2-spec.md` (mirrored to `SPEC.md` for worktree-local executor reads)
+- **Extends:** `docs/01-torrent-quarantine-v0.1-spec.md` (`I1..I10`, `S1..S21`, `Q1..Q5`)
+- **Status:** Agreed v0.2 Specification (post-`dev-planner` draft + `dev-critic` adversarial revision)
+- **Governance:** `CONSTITUTION.md` Articles I–VI, enforced deterministically by `python3 scripts/check_invariants.py` with `[tool.invariants]` in `pyproject.toml`.
+- **Epistemic labels:** *verified* (directly observed in repository files or live command output), *inferred* (deduced from POSIX/Linux/Python stdlib/Podman semantics), or *assumed* (to be proven live in `Q6`).
 
 ---
 
 ## 1. Purpose, Threat Model & Scope
 
 ### 1.1 Purpose
-`torrent-quarantine` v0.1 is a standalone, zero-pip-dependency Python 3.12+ CLI and library that downloads `.mkv` video files and `.srt` subtitles from untrusted `magnet:?` URIs (or ingests local untrusted `.mkv`/`.srt` files), disarms container, metadata, and subtitle attack surfaces through lossless Content Disarm & Reconstruction (CDR) inside an offline sandbox, and atomically promotes only verified, sanitized artifacts onto the host.
+`torrent-quarantine` v0.2 extends v0.1 with the durable job-lifecycle primitives needed by both interactive CLI users and a future decoupled minimal qBittorrent-style GUI:
+1. **Host-owned atomic job state** (`<work_root>/<job_id>/state.json`), **kernel-enforced `flock` job ownership** (`<work_root>/<job_id>/.lock`), and a **terminal history ledger** (`<work_root>/history/<job_id>.json`).
+2. **Live single-line terminal progress** (`--progress` on `stderr`, keeping `stdout` pure for `--progress --json`) driven by a non-blocking binary stdout drainer + pure-Python `aria2c` progress parser + disk-byte fallback.
+3. **Lifecycle control subcommands:** `status`, `pause`, `resume` (with zero-trust cryptographic/preflight/filesystem re-verification), and `cancel`, plus graceful `SIGINT`/`SIGTERM` auto-pause during Stage 1b.
 
-### 1.2 Threat Model
-The system assumes the following inputs and components are actively adversarial:
-1. **Remote BitTorrent peers, trackers, DHT nodes, and `.torrent` metadata** (malicious bencode recursion/memory bombs, path traversal, `.utf-8` key desynchronization, Unicode BiDi spoofing, executable/script trojans bundled alongside media, metadata substitution or webseed/`url-list` injection between fetch phases).
-2. **Stage 1 downloader process (`aria2c`)** compromised via remote network/protocol parser bugs attempting lateral movement to host loopback (`127.0.0.1`), RFC1918 LAN, CGNAT, link-local/cloud metadata, IPv6 on-link LAN neighbors, host filesystem/secrets, disk exhaustion, or disabling container firewall rules.
-3. **Downloaded `.mkv` and `.srt` payloads** containing container exploits, embedded executable/font attachments, cover-art `attached_pic` payloads, `ASS`/`SSA` `libass` styling exploits, data streams, chapter/segment-linking tricks, global or per-stream metadata tags, polyglots, media/duration/resolution bombs, or binary/control-character/BiDi-spoofed subtitle files.
-4. **Stage 2a remuxer processes (`ffprobe`/`ffmpeg`)** compromised while inspecting or remuxing untrusted media, attempting network exfiltration, mutating raw inputs, writing unexpected files/symlinks into staging, injecting forged report strings (ANSI/control chars), or planting malicious output bytes under an expected filename.
-   - *Honest residual trust boundary:* Stage 2b runs a **fresh** `agent-sandbox --net none` `ffprobe` audit over staged `.mkv` files to separate remuxing from structural certification, and `.srt` CDR runs purely in memory-safe host Python. Because v0.1 uses lossless stream copy (`-c:v copy -c:a copy`), compressed video/audio bitstreams themselves are not re-encoded; subtle mid-stream codec decoder bugs targeting a host media player remain a documented residual risk (see Section 6).
+### 1.2 New v0.2 Threat & Race Mitigations
+All v0.1 threats (`docs/01-torrent-quarantine-v0.1-spec.md` §1.2) remain active. v0.2 adds five concrete defenses:
+1. **Container-invisible state/history/locks:** `state.json`, `.lock`, `.pause-requested`, and `history/<job_id>.json` live strictly **outside** all Stage 1 (`meta/`, `meta-clean/`, `dl/`) and Stage 2 (`stage2a/`, `stage2b/`) mount points, written atomically (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`, `fsync`, `os.replace`) and read via `os.lstat` + `O_NOFOLLOW` + `<= 1 MiB` cap.
+2. **Kernel-enforced `flock` ownership (eliminates check-then-act, PID-reuse, and zombie races):** The running `fetch`/`resume` process holds an exclusive non-blocking `fcntl.flock(LOCK_EX | LOCK_NB)` on `<job_dir>/.lock` for the job's lifetime; the Linux kernel releases it automatically on exit or `SIGKILL`. `resume` acquires `.lock` exclusively before launching any container (preventing double-resume); `status` probes `.lock` non-destructively to detect crashed/stale jobs; `cancel` requires acquiring `.lock` exclusively so it can never delete a live job's directory out from under it.
+3. **Pause-vs-cleanup race & signal masking:** `pause` atomically writes `<job_dir>/.pause-requested` (`0600`) and updates `state.json` to `paused` **before** stopping Stage 1 containers; the active Stage 1b process checks `.pause-requested` before writing `state.json` and before error cleanup. Secondary `SIGINT`/`SIGTERM` signals are masked during the pause-transition window AND deferred during atomic host promotion (`promote_files_atomically`).
+4. **Zero-trust `resume` re-verification:** Before launching any container on `resume`, host re-verifies `<job_dir>/meta-clean/job.torrent` (`lstat` regular file, `<= 16 MiB`, `SHA-1(info) == state.btih`), re-runs `domain.evaluate_preflight` to derive selected indices/files (no duplicated `selected_*` state in `state.json`), walks `dl/` via `lstat` rejecting symlinks/FIFOs/devices and disk-budget overruns, and rejects pre-planted `stage2a/staging`.
+5. **Terminal escape injection:** `domain/progress.py` extracts **only numeric fields** from `aria2c` stdout and strips ANSI escapes, C0/C1 control chars, and BiDi overrides from all dynamic display strings (`title`, `output_dir`, `error.message`).
 
 ### 1.3 Non-Goals & Scope Cuts (Constitution Art. V)
-v0.1 explicitly **excludes**:
-- Background daemons, web UIs, RPC servers, or seeding (`--seed-time=0` always).
-- Archive extraction (`.zip`, `.rar`, `.7z`, `.tar`) or media formats other than `.mkv` and `.srt`.
-- Full video/audio re-encoding (lossless stream-copy CDR remux + 3-point decode smoke tests).
-- WireGuard VPN CLI implementation (the `NetworkPlanePort` protocol seam is preserved with zero dead CLI flags).
-- BitTorrent v2 (`btmh`-only / `file tree`-only) magnets and torrents lacking a v1 `info.files`/`info.length` list (hybrid v1+v2 torrents with a `btih` hash work via their v1 `info` bytes; `btmh`-only fails closed).
-- Modifications to sibling `agent-sandbox` v0.1 (consumed strictly via CLI `--sandbox-bin` -> `AGENT_SANDBOX_BIN` -> `PATH`).
+- Zero background daemons, RPC servers, `aria2c --enable-rpc=true`, Unix sockets, or GUI code.
+- **Zero edits** to `images/*`, `services/promotion.py` (`500/500`), `adapters/verifier_worker.py` (`499/500`), `domain/media_policy.py` (`487/500`), `services/verify_suite.py` (`433/500`), or `adapters/sandbox_agent_cli.py` (`321/500`).
+- **Cut per `dev-critic` Art. V review:** No `ProcessInspectorPort` / `PosixProcessInspector` (replaced by `flock`), no `fetch_metadata_observed` (Stage 1a emits stage-level event only), no `run_stage2_observed` / `ObservableSandboxVerifierPort` (Stage 2a/2b emit stage-level events only), no duplicated `selected_files`/`selected_indices` in `state.json`, no `--pause-on-interrupt` flag, and no `--purge` flag on `cancel`.
 
 ---
 
-## 2. Verified Baseline
+## 2. Verified Baseline & Line Budgets
 
-Verified on this workspace and host:
-- Package `torrent_quarantine` v`0.1.0`, Python `>=3.12`, entry point `torrent_quarantine.cli:main` (`pyproject.toml`, `bin/torrent-quarantine`).
-- Invariant gate (`pyproject.toml` `[tool.invariants]`): `max_module_lines = 500`, `driving_adapters = []`, `secret_scan_ignore = []`, `line_ratchet = {}`, `allowed_skips = {}`.
-- Checker `scripts/check_invariants.py` enforces stdlib-only imports, Hexagonal `LAYER_FORBIDDEN`, `<= 500` lines per `src/`/`scripts/` module, exception hygiene, zero hardcoded `/home/<user>` or `/Users/<user>` paths, and 0-skip `unittest` suite.
-- Verified live on host Podman 6.2.1 (rootless, `netavark`, `pasta`): `--network pasta:-4,--no-map-gw,--map-host-loopback,none` with `--cap-drop=ALL --cap-add=NET_ADMIN` in `net-guard` + `--network container:<net-guard> --userns=keep-id --user <uid>:<gid> --cap-drop=ALL` in the workload container succeeds cleanly.
-
----
-
-## 3. Locked System Invariants (`I1..I10`)
-
-Every invariant fails closed (Constitution Art. VI.1) and maps to deterministic tests (`S1..S21`) or live probes (`Q1..Q5`) in Section 7.
-
-### `I1` — Stdlib-Only, Hexagonal, Deterministic Core
-Zero third-party Python packages anywhere in `src/`, `tests/`, or `scripts/`. Strict Hexagonal walls (`domain -> ports -> services -> adapters -> cli`) with `driving_adapters = []`, every `src/` module `<= 500` lines, zero hardcoded user home paths, injected `ClockPort` and `IdGeneratorPort`, and `python3 scripts/check_invariants.py` passing with 0 errors, 0 warnings, and 0 skips without Podman, network, or wall-clock sleeps.
-
-### `I2` — Ephemeral Rootless Stage 1 Isolation & IPv4-Only `net-guard` Firewall
-1. **`net-guard`** (`torrent-quarantine-netguard:v0.1`) runs **IPv4-only** via `--network pasta:-4,--no-map-gw,--map-host-loopback,none` (eliminating host loopback mapping AND the entire IPv6 on-link `/64` / 6to4 / Teredo attack surface), `--dns 1.1.1.1 --dns 9.9.9.9`, `--cap-drop=ALL --cap-add=NET_ADMIN` (rootless userns only, zero host root), `--security-opt=no-new-privileges:true`, `--read-only`, `--tmpfs /run:rw,noexec,nosuid,nodev,size=16m,mode=1777`, `--memory=128m`, `--cpus=0.5`, `--pids-limit=64`, `--init`.
-2. `images/netguard/egress.nft` loads `table ip netguard` with:
-   - `chain output { type filter hook output priority 0; policy accept; ... }` dropping `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`.
-   - `chain forward { type filter hook forward priority 0; policy drop; }`.
-3. **Readiness gate (no startup race):** Host runs `podman exec <net-guard> nft list table ip netguard` and **must** verify both `chain output` (`type filter hook output`) and the required blocked CIDRs (`10.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`) are active before creating any `downloader` container.
-4. **`downloader`** (`torrent-quarantine-downloader:v0.1`, `aria2c`) joins `--network container:<net-guard>` with `--userns=keep-id`, `--user <uid>:<gid>`, **`--cap-drop=ALL`**, `--security-opt=no-new-privileges:true`, `--read-only`, `--tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777`, `--tmpfs /run:rw,noexec,nosuid,nodev,size=32m,mode=1777`, `--memory`, `--cpus`, `--pids-limit`, `--init`, zero host `$HOME`/secrets/sockets/env. Because `downloader` lacks `CAP_NET_ADMIN`, it cannot alter or flush `net-guard`'s rules.
-5. **Teardown-before-read ordering:** Phase 1a container is unconditionally force-removed (`podman rm -f`) **before** host inspects `<job_dir>/meta/`. Phase 1b and `net-guard` containers are unconditionally force-removed **before** host inspects `<job_dir>/dl/`.
-
-### `I3` — Two-Phase Magnet Fetch, Canonical Rebuild, Infohash Binding & Disk Watchdog
-1. **Canonical magnet rebuild:** Host parses the input `magnet:?` URI, requires a valid `xt=urn:btih:<40-hex | 32-base32>` (normalized to 40-char lowercase hex; `btmh`-only magnets fail closed), extracts only validated `http://`/`https://`/`udp://` `tr=` trackers (no control chars), and **rebuilds a canonical magnet** `magnet:?xt=urn:btih:<hex>[&tr=<urlencoded>...]` stripping `xs=`, `as=`, `ws=`, and untrusted parameters.
-2. **Phase 1a:** Runs `aria2c --bt-metadata-only=true --bt-save-metadata=true --seed-time=0 --enable-rpc=false -d /quarantine <canonical_magnet>` mounting `<job_dir>/meta:/quarantine:rw`, then removes the Phase 1a container.
-3. **Strict metadata check:** Host verifies `<job_dir>/meta/` contains **exact count 1** regular `.torrent` file (via `os.lstat`; fails closed if 0 files, >1 files, subdirectories, or symlinks/special files exist), enforces `size <= 16 MiB`, and parses with pure-stdlib `domain/bencode.py` (`max_depth=32`, `max_items=200_000`, canonical integer/length rules, zero trailing bytes).
-4. **Cryptographic infohash binding & minimal `.torrent` rebuild:** Host computes `SHA-1` over the exact raw byte slice of the `info` dictionary and fails closed unless it equals the magnet's `btih`. Host then writes a **minimal sanitized `.torrent`** `<job_dir>/meta-clean/job.torrent` (`0444`) containing ONLY `{b"info": <raw verified info bytes>, b"announce-list": <validated trackers from magnet & outer torrent>}` — stripping attacker-injected `url-list`, `httpseeds`, `nodes`, and unvalidated `announce` URLs.
-5. **Phase 1b + host disk watchdog:** Mounts `<job_dir>/meta-clean/job.torrent:/meta/job.torrent:ro` and `<job_dir>/dl:/quarantine:rw`, passing `--select-file=<1-based indices>`, `--seed-time=0`, `--bt-stop-timeout=<sec>`, `--file-allocation=none`, `--allow-overwrite=false`, `--bt-save-metadata=false`, `--enable-rpc=false`, `/meta/job.torrent`. While Phase 1b runs, the host polls total bytes inside `<job_dir>/dl` (via injected `ClockPort`) against `max_total_bytes + 128 MiB` slack and immediately kills (`podman rm -f`) the downloader container on breach.
-
-### `I4` — Fail-Closed Preflight Policy Gate
-1. **Path & `.utf-8` consistency validation:** Validate `info.name` (and `info.name.utf-8` if present, rejecting mismatches with `info.name`) and every file's `path` (and `path.utf-8` if present, rejecting mismatches with `path`). Reject empty segments, absolute paths, `.`/`..`, backslashes, drive prefixes (`X:`), NUL/control chars, Unicode BiDi spoofing (`U+202A`–`U+202E`, `U+2066`–`U+2069`), segment length `> 200`, depth `> 16`, total path length `> 512`, or duplicate paths after normalization and case-folding.
-2. **Suspicious executable sibling hard-reject (user-locked):** If ANY file in the torrent has a case-insensitive suffix in the 35-extension blocklist (`.exe`, `.scr`, `.bat`, `.cmd`, `.com`, `.msi`, `.ps1`, `.vbs`, `.vbe`, `.js`, `.jse`, `.wsf`, `.hta`, `.lnk`, `.pif`, `.sh`, `.bash`, `.zsh`, `.bin`, `.run`, `.appimage`, `.elf`, `.dll`, `.so`, `.dylib`, `.dmg`, `.pkg`, `.iso`, `.img`, `.jar`, `.apk`, `.deb`, `.rpm`, `.py`, `.pl`, `.rb`), **reject the entire torrent** unless `--allow-suspicious-siblings` is explicitly passed.
-3. **Download allowlist:** Select ONLY `.mkv` and `.srt` files (case-insensitive); benign siblings (`.nfo`, `.txt`, `.jpg`, `.png`) are skipped via `--select-file`. Fail closed if `mkv_count == 0`, `selected_count > max_files` (default `32`), or `selected_total_bytes > max_total_bytes` (default `20 GiB`).
-
-### `I5` — Separated Stage 2a (CDR Remux) & Stage 2b (Post-CDR Audit) via `agent-sandbox --net none`
-1. `agent-sandbox` binary discovery order: `--sandbox-bin` -> `AGENT_SANDBOX_BIN` -> `shutil.which("agent-sandbox")`. Fail closed (`sandbox_binary_not_found`) if unresolved or non-executable.
-2. Host generates `<job_dir>/policy.toml` (`0600`, non-symlink regular file) strictly **outside** the mounted Stage 2 workspace (`<job_dir>/stage2a` or `<job_dir>/stage2b`), enforcing `mode = "none"`, `allow_vars = []`, `mask_env_files = true`, `workload_image = "torrent-quarantine-verifier:v0.1"`, and explicit `memory`/`cpus`/`pids_limit`.
-3. **Separation of powers (Stage 2a vs Stage 2b):**
-   - **Stage 2a** mounts `<job_dir>/stage2a` (`raw/` + `staging/` + `manifest.json`) in `agent-sandbox --net none` to probe, decode-smoke-test, and lossless-CDR-remux `.mkv` files into `staging/`. Tears down via `agent-sandbox down` in `finally`.
-   - **Stage 2b** runs a **separate, fresh** `agent-sandbox --net none` container over `<job_dir>/stage2b` (containing ONLY the staged `.mkv` files from 2a, chmodded `0444`, SHA-256 verified before/after) solely to run `ffprobe` and verify post-CDR structural invariants (`I7.5`). Tears down via `agent-sandbox down` in `finally`.
-   - Host sanitizes any untrusted strings returned by worker JSON (stripping ANSI escape sequences and control chars) and computes `raw_sha256`, `clean_sha256`, and file sizes strictly on the host.
-
-### `I6` — Bit-Boundary Hygiene & Raw Input Immutability
-1. After Stage 1 containers are removed, host validates ONLY preflight-approved relative paths in `<job_dir>/dl/` via segment-by-segment `os.lstat` (`S_ISREG` only, zero symlinks/FIFOs/devices), checks actual size bounds, moves approved `.mkv` files to `<job_dir>/stage2a/raw/` and approved `.srt` files to `<job_dir>/srt-raw/` under flat deterministic names, then deletes `<job_dir>/dl/` (with chmod-safe `rmtree`) before Stage 2 begins. Unselected piece-boundary files never enter Stage 2.
-2. In `verify-local`, caller source files are copied (never mutated) into `<job_dir>/stage2a/raw/` (`.mkv`) and `<job_dir>/srt-raw/` (`.srt`).
-3. Every file in `stage2a/raw/` and `stage2b/raw/` is chmodded `0444` and its streaming `SHA-256` is recorded before `agent-sandbox up` and re-verified (`lstat` + `SHA-256`) after `agent-sandbox down`. Any mismatch fails closed with zero promotion.
-
-### `I7` — Mandatory Lossless MKV Verification, Decode Smoke Test & CDR Remux
-Every `.mkv` must pass:
-1. Regular file (`lstat`), `0 < size <= max_file_bytes`, first 4 bytes equal EBML magic `1A 45 DF A3` (checked both in Stage 2a and on host over staged output).
-2. `ffprobe -v error -show_format -show_streams -show_chapters -of json` (Stage 2a):
-   - `format_name` tokens include `"matroska"`.
-   - Finite `duration` with `0 < duration <= max_duration_seconds` (default `43200`s / 12h).
-   - `>= 1` non-`attached_pic` video stream with `codec_name` in `{"h264", "hevc", "av1", "vp9", "mpeg4", "mpeg2video", "vc1"}` and `0 < width <= 7680`, `0 < height <= 4320`. Fail closed on any non-allowlisted real video stream.
-   - All audio streams have `codec_name` in `{"aac", "ac3", "eac3", "opus", "flac", "dts", "mp3", "vorbis", "truehd"}` or prefix `"pcm_"`. Fail closed on any non-allowlisted audio stream.
-   - Classify all `attachment` streams, `attached_pic` video streams (`disposition.attached_pic == 1`), `data` streams, bitmap subtitles (`hdmv_pgs_subtitle`, `dvd_subtitle`), and styled text subtitles (`ass`, `ssa`).
-3. **Bounded decode smoke test (Stage 2a):** Decode 1 frame from the primary video stream at up to 3 deduplicated timestamps (`0`, `duration / 2`, `max(0, duration - 5)`) via `ffmpeg -v error -nostdin -xerror -ss <t> -i <in> -map 0:<v_idx> -frames:v 1 -f null -` under per-probe timeout.
-4. **Lossless CDR remux (Stage 2a):** Build a brand-new Matroska file in `/workspace/staging/<safe_name>` using explicit positive `-map 0:<idx>` mappings ONLY for verified video, audio, and allowed subtitles, plus `-map_metadata -1 -map_metadata:s -1 -map_chapters -1 -xerror -f matroska`, `-c:v copy -c:a copy`:
-   - Explicit positive `-map` automatically omits all attachments, `attached_pic` cover art, and data streams; `-map_metadata -1 -map_metadata:s -1 -map_chapters -1` strips global tags, per-stream tags, and chapters.
-   - Keeps `subrip`/`webvtt` (`copy`); **converts `ass`/`ssa` -> `srt`** (`-c:s:<out_sub_idx> srt`); **drops** `hdmv_pgs_subtitle`/`dvd_subtitle` unless `--allow-bitmap-subs` is set; drops any other subtitle codec.
-5. **Independent post-CDR `ffprobe` audit (Stage 2b — fresh `--net none` container):** Confirms output format includes `"matroska"`, `>= 1` valid video stream, `0` attachments, `0` `attached_pic`, `0` data streams, `0` chapters, `0` `ass`/`ssa` streams, `0` global or per-stream `tags` (allowing only standard muxer-emitted keys `ENCODER`/`DURATION` if ffmpeg emits them automatically — wait: empirically checked in `Q4`, stripping all non-muxer tags and rejecting any arbitrary tags!), and only allowlisted codecs.
-
-### `I8` — Host-Side Strict Canonical `.srt` Verification & CDR
-Every external `.srt` is verified and canonically reconstructed in pure-stdlib host Python (`domain/srt.py`, zero container IPC required):
-1. Regular file (`os.lstat`, zero symlinks), `0 < size <= 2 MiB` (`2_097_152` bytes).
-2. Strict UTF-8 decoding; strip optional leading UTF-8 BOM (`U+FEFF`).
-3. Zero NUL bytes, zero C0/C1 control chars except `\t`, `\r`, `\n`, and zero Unicode BiDi override chars (`U+202A`–`U+202E`, `U+2066`–`U+2069`).
-4. Valid SRT cue structure (`>= 1` cue; numeric index line, strict `HH:MM:SS,mmm --> HH:MM:SS,mmm` with `00 <= MM,SS <= 59` and `start_ms <= end_ms`, `>= 1` non-empty text line per cue).
-5. Re-emitted canonically with sequential indices (`1..N`) and `\n` line endings (`0644`).
-
-### `I9` — Atomic Non-Clobbering Promotion & Chmod-Safe Cleanup
-1. Host validates `<job_dir>/stage2a/staging/` contains **only** the exact expected `.mkv` filenames (regular files via `lstat`, non-empty, EBML magic `1A 45 DF A3`, `<= max_file_bytes`, zero unexpected files or symlinks).
-2. Output filenames are flat, ASCII-sanitized (`[A-Za-z0-9._-]`, no leading `.` or `-`, length `<= 180`), deterministically disambiguated (`<stem>__02<ext>`) on intra-job collision.
-3. **Atomic non-clobbering promotion:** For each clean file, copy to `<output_dir>/.tq-part-<job_id>-<idx>` (`0644`, `O_CREAT | O_EXCL`), `fsync` the file descriptor, then atomically `os.link(tmp_path, final_path)` (which fails atomically with `FileExistsError` if `final_path` exists!) and `os.unlink(tmp_path)`. If any file fails, unlink all temporary and previously linked files from this job before raising.
-4. **Commit marker:** Write `<output_dir>/<job_id>.quarantine-report.json` (`schema_version = 1`) **last**, using the same temp + `fsync` + `os.link` pattern.
-5. **Chmod-safe cleanup:** `<job_dir>` is removed via a chmod-walking `safe_rmtree` (recovering from attacker-created `0000`/`0555` directories without masking primary errors) unconditionally on success, and by default on failure unless `--keep-quarantine-on-fail` is passed (`0700`).
-
-### `I10` — `NetworkPlanePort` Seam
-`ports/runtime.py` isolates Stage 1 networking behind `NetworkPlanePort` so future WireGuard/VPN adapters can plug in without modifying `domain/` or `services/`. No dead CLI flags are exposed in v0.1.
+Verified on this repo and host:
+- `python3 scripts/check_invariants.py`: **112 passed, 0 failed, 0 skipped**, `max_module_lines = 500`, `driving_adapters = []`, `line_ratchet = {}`, `allowed_skips = {}`.
+- **Verified live on `torrent-quarantine-downloader:v0.1` (`aria2c 1.37.0`):**
+  - `A1` (*verified*): `aria2c` emits `[#<hex> <done>/<total>(<pct>%) CN:<n> SD:<n> DL:<rate> UL:<rate>(<tot>) ETA:<eta>]` lines on piped stdout under `podman run`.
+  - `A2` (*verified*): `aria2c` accepts `--continue=true --auto-file-renaming=false --check-integrity=true` alongside `--allow-overwrite=false --file-allocation=none --bt-save-metadata=false --enable-rpc=false --no-conf=true --enable-dht6=false --dht-file-path=/tmp/dht.dat`.
+- **Target `src/` line budgets (hard cap 500):**
+  - Untouched: `services/promotion.py` (`500`), `adapters/verifier_worker.py` (`499`), `domain/media_policy.py` (`487`), `services/verify_suite.py` (`433`), `adapters/sandbox_agent_cli.py` (`321`).
+  - Modified/new: `services/pipeline.py` (`<= 485`), `adapters/runtime_aria2.py` (`<= 465`, delegating to `adapters/aria2_control.py <= 260`), `adapters/system_std.py` (`<= 240`), `cli.py` (`<= 475`), `domain/job_state.py` (`<= 240`), `domain/progress.py` (`<= 240`), `ports/state.py` (`<= 110`), `adapters/state_store_fs.py` (`<= 290`), `adapters/progress_stderr.py` (`<= 160`), `services/job_lifecycle.py` (`<= 220`), `services/job_control.py` (`<= 320`).
+- **Backward compatibility:** v0.1 `@runtime_checkable` Protocols (`RunningProcess`, `ProcessRunnerPort`, `NetworkPlanePort`, `DownloaderRuntimePort`, `SandboxVerifierPort`) keep their exact v0.1 members unchanged; v0.2 adds narrow sub-protocols (`PeekableRunningProcess`, `ObservableDownloaderPort`) and new ports (`JobStateStorePort`, `ProgressReporterPort`, `ContainerControlPort`).
 
 ---
 
-## 4. Architecture & Hexagonal Repository Layout
+## 3. Locked v0.2 System Invariants (`I11..I16`)
+
+### `I11` — Host-Owned Atomic State (`state.json`), Kernel `flock` (`.lock`) & History Ledger (`history/<job_id>.json`)
+1. **Container isolation:** `<job_dir>/state.json`, `<job_dir>/.lock`, `<job_dir>/.pause-requested`, and `<work_root>/history/<job_id>.json` live strictly outside every container mount. `FileJobStateStore` rejects paths escaping `<work_root>` or crossing symlinks.
+2. **Atomic `0600` writes:** `state.json`, `history/<job_id>.json`, and `.pause-requested` are written via unique temp file (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`), `os.fchmod(fd, 0o600)`, `os.fsync(fd)`, and `os.replace(tmp, target)`. Temp files are unlinked in `finally` on error. `<work_root>/history` is created mode `0700`.
+3. **Strict validated reads:** Reads check `os.lstat` (`S_ISREG`, non-symlink), open with `O_RDONLY | O_NOFOLLOW`, enforce `<= 1 MiB`, and validate `schema_version == 1`, strict `job_id` regex (`^tq-[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`), known `stage` enum, non-negative bounds, and `policy_snapshot` types.
+4. **Kernel `flock` ownership:**
+   - `acquire_job_lock(job_id)` opens `<job_dir>/.lock` (`O_RDWR | O_CREAT | O_NOFOLLOW`, `0o600`), acquires `fcntl.flock(fd, LOCK_EX | LOCK_NB)`, and returns a releasable `JobLockHandle`; raises `JobControlError(code="job_already_running")` on `BlockingIOError`.
+   - `is_job_locked(job_id)` probes `<job_dir>/.lock` with `LOCK_EX | LOCK_NB` (immediately unlocking and closing if acquired; never creating `.lock` if absent) and returns `True` iff another process currently holds the exclusive lock.
+5. **Write-rate floor & terminal history ordering:**
+   - Periodic `downloading` `state.json` writes are throttled to at least **`>= 2.0s`** (via injected `ClockPort.monotonic()`), while stage transitions write immediately.
+   - **Completed:** write `history/<job_id>.json` (`stage="completed"`, `resumable=False`, `pid=None`, `report_path`, `promoted_files`) **after** atomic host promotion and **before** `safe_rmtree(job_dir)`.
+   - **Failed:** write `history/<job_id>.json` (`stage="failed"`, `resumable=False`, `pid=None`, sanitized `error`) **before** `_finalize_job_dir`. If the history write itself fails (`OSError` / `JobStateError`), swallow safely so the primary error is never masked and `<job_dir>` cleanup still executes.
+   - **Paused:** do **not** write `history/`; retain `<job_dir>` (`0700`) with `state.json` (`stage="paused"`, `resumable=True`, `pid=None`).
+   - **Cancelled:** write `history/<job_id>.json` (`stage="failed"`, `error.code="job_cancelled"`, `resumable=False`, `pid=None`) **before** `safe_rmtree(job_dir)`.
+
+### `I12` — Non-Blocking Binary Pipe Drain, `aria2c` Progress Parser & Stderr-Only `--progress`
+1. **Non-blocking binary pipe drain (`adapters/system_std.py`):** `SubprocessRunner.spawn()` opens `stdout`/`stderr` in **binary mode** (`text=False`) and `_StreamDrainer` reads via `os.read(stream.fileno(), 4096)` (returning immediately as soon as *any* bytes are available, never blocking until 8192 chars!) decoded with `codecs.getincrementaldecoder("utf-8")("replace")` into a bounded `256 KiB` tail ring buffer. `SubprocessProcess.peek_stdout_tail(max_chars=8192)` returns the latest tail non-blockingly under a lock.
+2. **Numeric-only `aria2c` parser (`domain/progress.py`):** Parses `[#<hex> <done>/<total>(<pct>%) ...]` lines handling `B`/`KiB`/`MiB`/`GiB`/`TiB`/`PiB` (and decimal `KB`/`MB`/`GB`/`TB`), `CN:<int>`, `SD:<int>`, `DL:<rate>`, `UL:<rate>`, and compound ETAs (`\d+d`, `\d+h`, `\d+m`, `\d+s`). Extracts **only validated numeric fields**.
+3. **Host disk-byte fallback:** When no `aria2c` line has been parsed yet, Stage 1b synthesizes progress from `measure_directory_bytes(dl_dir)` against host-verified `preflight.selected_total_bytes` (`percent = min(99.9, 100.0 * disk_bytes / total_bytes)`).
+4. **Stderr-only rendering (`adapters/progress_stderr.py`):**
+   - Writes exclusively to `stderr` so `stdout` remains 100% pure for `--progress --json`.
+   - TTY (`stderr.isatty()`): redraws a single line in place via `\r\x1b[2K`, truncated to terminal width (`columns - 1`), throttled (`0.5s` via `ClockPort`, immediate on stage change), emitting one trailing `\n` on `close()`.
+   - Non-TTY: emits zero ANSI escapes and zero `\r`, writing throttled (`5.0s`, immediate on stage change) newline-terminated lines.
+   - All dynamic text is stripped of ANSI escapes, C0/C1 control chars, and BiDi overrides.
+
+### `I13` — Read-Only Fail-Closed `status` Discovery & `flock`-Based Stale Detection
+1. `status` is strictly **read-only** (never writes `state.json`, never creates `.lock`, never touches containers).
+2. Missing `<work_root>` returns an empty list (exit `0`). Any symlink or special file at `<work_root>`, `<work_root>/history`, `tq-*`, `state.json`, or `history/<job_id>.json` fails closed (`PathSecurityError`, exit `2`).
+3. **Stale detection via `flock`:** For any active-stage (`fetching_metadata`, `preflight`, `downloading`, `stage2a_remux`, `stage2b_audit`, `promoting`) `state.json`, `stale = not state_store.is_job_locked(job_id)`. Effective `resumable = True` iff `state.mode == "fetch"`, `state.stage in {"paused", "downloading"}`, `not is_locked`, `<job_dir>/meta-clean/job.torrent` is a regular file (`lstat`), and `<job_dir>/dl` is a real directory (`lstat`).
+4. **O(N) history cap:** `list_history_states(limit=20 | None)` sorts `history/tq-*.json` entries by `os.lstat(p).st_mtime_ns` descending and reads only the top `limit` files (all files when `--all` is passed), also reporting `history_total` and `history_truncated`.
+
+### `I14` — Race-Free `pause`, Signal-Masked Stage 1b Auto-Pause & Safe `cancel`
+1. **External `pause <job_id>`:**
+   - Loads active `state.json`, requires `mode == "fetch"` and `stage in {"downloading", "paused"}`, and verifies `meta-clean/job.torrent` + `dl/` via `lstat`.
+   - Step 1: Atomically creates `<job_dir>/.pause-requested` (`0600`).
+   - Step 2: Atomically updates `<job_dir>/state.json` to `stage="paused"`, `resumable=True`, `pid=None`, `speed_bps=None`, `eta_seconds=None`.
+   - Step 3: Stops `tq-dl-fetch-<job_id>` (`-t 5`) and `tq-netguard-<job_id>` via `ContainerControlPort`.
+   - Idempotent on already-`paused` jobs (`already_paused: true`); fails closed (`job_not_pausable`, exit `2`) on any other stage.
+2. **Primary-process pause cooperation & signal masking:**
+   - Active Stage 1b checks `is_pause_requested(job_id)` before every `state.json` update and on any Stage 1b exit/error.
+   - During the pause-transition window (both external pause detection and `SIGINT`/`SIGTERM` auto-pause in Stage 1b), secondary `SIGINT`/`SIGTERM` signals are temporarily masked (`signal.SIG_IGN` on main thread, restored in `finally`) so cleanup & `state.json` transition finish atomically without leaving orphaned containers.
+   - During atomic host promotion (`promote_files_atomically`), `SIGINT`/`SIGTERM` are deferred until the promotion call returns so files and the commit-marker report are never torn in half.
+   - Stage 1b pause exits with code **`2`** and `error.code == "job_paused"`, `details = {"job_id": ..., "resumable": True}` (intentional binary exit contract: `0` = verified artifacts promoted, `2` = not completed; GUI checks `error.code == "job_paused"`).
+   - Interrupts during Stage 1a, preflight, Stage 2a, or Stage 2b are non-resumable (`error.code == "job_interrupted"`, recorded in `history/`, cleaned per `keep_quarantine_on_fail`).
+3. **Safe `cancel <job_id>` (never deletes a live job or ambiguous promotion!):**
+   - Fails closed if job does not exist (`job_not_found`) or is already terminal (`job_already_completed` / `job_already_failed`).
+   - Attempts `acquire_job_lock(job_id)`. If lock is held -> fails closed with **`job_running`** (caller must `pause <job_id>` first!).
+   - If lock is free and `state.stage == "promoting"` -> fails closed with **`job_promoting_ambiguous`** (files may already have been promoted; refuse to mark cancelled).
+   - Otherwise (paused or stale non-`promoting` job): marks `.pause-requested`, stops any leftover Stage 1 containers, writes `job_cancelled` terminal entry to `history/<job_id>.json`, releases `.lock`, and deletes `<job_dir>` via `safe_rmtree`. Never touches `<output_dir>`.
+
+### `I15` — Zero-Trust `resume` Re-Verification
+Before `resume <job_id>` starts any container:
+1. **Exclusive lock & state check:** Acquires `acquire_job_lock(job_id)` exclusively (live owner -> `job_already_running`). Validates `state.json` (`mode == "fetch"`, valid 40-char lowercase hex `btih`, valid non-symlink `output_dir`, `stage in {"paused", "downloading"}`, `resumable == True`).
+2. **Policy lock:** Reconstructs `PolicyConfig` from `state.policy_snapshot`; only `--timeout` and `--keep-quarantine-on-fail` may be overridden via CLI.
+3. **Cryptographic & preflight re-verification:** `lstat_regular_file` on `<job_dir>/meta-clean/job.torrent` (`<= max_torrent_bytes`), reads via `O_RDONLY | O_NOFOLLOW`, parses via `domain.parse_torrent_bytes`, verifies `parsed.infohash_hex == state.btih`, and re-runs `domain.evaluate_preflight` to derive `selected_indices` and `selected_files` directly from the verified torrent.
+4. **Quarantine `dl/` hygiene & disk budget:** Verifies `<job_dir>/dl` is a real non-symlink dir, runs `promo.walk_regular_files_no_symlinks(dl_dir)`, verifies total bytes `<= cfg.max_total_bytes + cfg.disk_watchdog_slack_bytes`, and rejects any unexpected pre-existing `<job_dir>/stage2a/staging`.
+5. **Hardened resumable Stage 1b + shared tail:** Clears `.pause-requested`, stops any leftover containers, updates `state.json` (`stage="downloading"`, `pid=os.getpid()`), starts IPv4-only `net-guard`, runs `aria2c` with `--continue=true --auto-file-renaming=false --check-integrity=true` plus all v0.1 hardening flags, and on completion calls the **exact same** `_isolate_and_promote_fetched_files` path as `fetch_magnet`.
+
+### `I16` — Zero Regression on v0.1 Invariants & Tests
+All v0.1 invariants (`I1..I10`), all 112 existing tests (with version bumped to `0.2.0` in `pyproject.toml`, `__init__.py`, `test_scaffold.py`), and `Q1..Q5` continue passing with `0` errors, `0` warnings, and `0` skips.
+
+---
+
+## 4. Hexagonal Module Layout & `state.json` Schema
 
 ```text
-torrent-quarantine/
-├── CONSTITUTION.md                         # Canonical governance (verified)
-├── pyproject.toml                          # Package + [tool.invariants] (verified)
-├── SPEC.md                                 # Byte-for-byte mirror of docs/01-...-spec.md
-├── docs/
-│   └── 01-torrent-quarantine-v0.1-spec.md  # Canonical specification (Art. IV.1)
-├── README.md                               # Quickstart + verified CLI examples
-├── bin/
-│   └── torrent-quarantine                  # Wrapper -> python3 -m torrent_quarantine (verified)
-├── scripts/
-│   └── check_invariants.py                 # Deterministic invariant gate (verified)
-├── images/
-│   ├── netguard.Containerfile              # Alpine 3.21 + nftables
-│   ├── netguard/
-│   │   ├── egress.nft                      # IPv4-only table ip netguard drop ruleset
-│   │   └── entrypoint.sh                   # Apply nft -f, verify, sleep
-│   ├── downloader.Containerfile            # Alpine 3.21 + aria2 + ca-certificates (USER 10001)
-│   ├── verifier.Containerfile              # Alpine 3.21 + python3 + ffmpeg + /opt/tq (USER 10001)
-│   └── verifier_entrypoint.py              # Minimal /opt/tq launcher immune to env-stripping
-├── src/torrent_quarantine/
-│   ├── __init__.py                         # Version (verified)
-│   ├── __main__.py                         # Composition root shim (~10 lines)
-│   ├── cli.py                              # Composition root + argparse CLI (~270 lines)
-│   ├── domain/                             # Stdlib-only pure logic (ZERO IO/subprocesses)
-│   │   ├── __init__.py                     # (~15 lines)
-│   │   ├── errors.py                       # Typed error hierarchy + error codes (~75 lines)
-│   │   ├── models.py                       # Frozen dataclasses, PolicyConfig, reports (~240 lines)
-│   │   ├── bencode.py                      # Depth/item-capped parser + infohash + minimal encoder (~220 lines)
-│   │   ├── magnet.py                       # Strict btih parser + canonical magnet builder (~150 lines)
-│   │   ├── paths.py                        # Torrent path/.utf-8 validation + flat sanitizer (~180 lines)
-│   │   ├── torrent_policy.py               # Preflight gate + 35-ext hard-reject + allowlist (~220 lines)
-│   │   ├── media_policy.py                 # EBML, ffprobe parser, CDR argv planner, post-audit (~290 lines)
-│   │   └── srt.py                          # Strict UTF-8 SRT parser & canonical CDR (~160 lines)
-│   ├── ports/                              # Protocol boundaries (imports: stdlib, domain)
-│   │   ├── __init__.py                     # (~15 lines)
-│   │   ├── system.py                       # ClockPort, IdGeneratorPort, ProcessRunnerPort (~80 lines)
-│   │   └── runtime.py                      # NetworkPlanePort, DownloaderRuntimePort, SandboxVerifierPort (~150 lines)
-│   ├── services/                           # Use-cases (imports: stdlib, domain, ports)
-│   │   ├── __init__.py                     # (~15 lines)
-│   │   ├── promotion.py                    # lstat walk, SHA-256, policy.toml, safe_rmtree, atomic link (~270 lines)
-│   │   ├── pipeline.py                     # inspect_torrent, fetch_magnet, verify_local (~350 lines)
-│   │   └── verify_suite.py                 # Live probe orchestrator Q1..Q5 (~290 lines)
-│   └── adapters/                           # Concrete IO/CLI adapters (imports: stdlib, domain, ports)
-│       ├── __init__.py                     # (~15 lines)
-│       ├── system_std.py                   # SystemClock, UuidIdGenerator, SubprocessRunner (~75 lines)
-│       ├── runtime_netguard.py             # Rootless Podman net-guard + readiness + probes (~220 lines)
-│       ├── runtime_aria2.py                # Rootless Podman aria2c + disk watchdog + build (~260 lines)
-│       ├── sandbox_agent_cli.py            # agent-sandbox CLI discovery + up/exec/down (~200 lines)
-│       └── verifier_worker.py              # In-container Stage 2a remux & Stage 2b audit (~280 lines)
-└── tests/
-    ├── test_scaffold.py                    # Existing version test (verified)
-    ├── test_bencode.py                     # S1..S2
-    ├── test_preflight.py                   # S3..S6
-    ├── test_media_and_srt.py               # S7..S10
-    ├── test_promotion.py                   # S11..S12
-    ├── test_pipeline.py                    # S13..S15
-    ├── test_adapters.py                    # S16..S18
-    ├── test_verifier_worker.py             # S19
-    └── test_cli_and_verify.py              # S20..S21
+src/torrent_quarantine/
+├── __init__.py                    # Version "0.2.0"
+├── __main__.py                    # Unchanged
+├── cli.py                         # + --progress, status/pause/resume/cancel, signal wiring (<= 475)
+├── domain/
+│   ├── __init__.py                # + v0.2 re-exports
+│   ├── errors.py                  # + JobStateError, JobControlError, JobPausedError
+│   ├── job_state.py               # [NEW] JobStage, PolicySnapshot, JobState, JobStatusView, validate_job_id
+│   ├── progress.py                # [NEW] Aria2Progress, DownloadProgressSample, ProgressEvent, parser & formatters
+│   └── (models, bencode, magnet, paths, torrent_policy, media_policy, srt — UNCHANGED)
+├── ports/
+│   ├── __init__.py                # + v0.2 re-exports
+│   ├── system.py                  # + PeekableRunningProcess
+│   ├── runtime.py                 # + ObservableDownloaderPort, ContainerControlPort
+│   └── state.py                   # [NEW] JobLockHandle, JobStateStorePort, ProgressReporterPort
+├── services/
+│   ├── __init__.py                # + job_control exports
+│   ├── promotion.py               # UNCHANGED (500/500)
+│   ├── verify_suite.py            # UNCHANGED (433/500)
+│   ├── job_lifecycle.py           # [NEW] JobTracker + signal-masking context manager
+│   ├── pipeline.py                # Hooks JobTracker + shared _isolate_and_promote_fetched_files (<= 485)
+│   └── job_control.py             # [NEW] list_jobs_status, get_job_status, pause_job, resume_job, cancel_job
+└── adapters/
+    ├── __init__.py                # + v0.2 re-exports
+    ├── system_std.py              # Binary os.read _StreamDrainer + peek_stdout_tail() (<= 240)
+    ├── runtime_netguard.py        # + NETGUARD_CONTAINER_PREFIX constant (<= 420)
+    ├── runtime_aria2.py           # Delegates Stage 1b observed/resume to aria2_control.py (<= 465)
+    ├── aria2_control.py           # [NEW] download_selected_observed + PodmanContainerController (<= 260)
+    ├── state_store_fs.py          # [NEW] FileJobStateStore (flock .lock, atomic 0600 state/history/pause) (<= 290)
+    ├── progress_stderr.py         # [NEW] StderrProgressRenderer & NullProgressReporter (<= 160)
+    ├── sandbox_agent_cli.py       # UNCHANGED (321/500)
+    └── verifier_worker.py         # UNCHANGED (499/500)
 ```
 
-### 4.1 Per-Job Directory Layout (`<job_dir>`)
-Created under `<work_root>/<job_id>/` (default `$XDG_STATE_HOME/torrent-quarantine/jobs` or `~/.local/state/torrent-quarantine/jobs` via `Path.home()`, mode `0700`):
-```text
-<job_dir>/                          # 0700, owned by host user
-├── meta/                           # Stage 1a mount (/quarantine:rw)
-├── meta-clean/                     # Host-rebuilt minimal job.torrent (0444, mounted :ro in 1b)
-├── dl/                             # Stage 1b mount (/quarantine:rw); wiped before Stage 2
-├── srt-raw/                        # Approved .srt files for host-side pure-Python CDR
-├── srt-clean/                      # Host-sanitized canonical .srt files (0644)
-├── policy.toml                     # 0600, host-trusted agent-sandbox policy (OUTSIDE stage2a/stage2b)
-├── sandbox-state-2a/               # agent-sandbox --state-dir for Stage 2a
-├── sandbox-state-2b/               # agent-sandbox --state-dir for Stage 2b
-├── stage2a/                        # Mounted as /workspace in Stage 2a (--net none)
-│   ├── manifest.json               # 0444
-│   ├── raw/                        # 0444 approved .mkv files (SHA-256 verified pre/post)
-│   └── staging/                    # 0755; Stage 2a writes clean CDR .mkv files here
-└── stage2b/                        # Mounted as /workspace in Stage 2b (--net none)
-    ├── manifest.json               # 0444 (audit-only mode)
-    └── raw/                        # 0444 staged .mkv files copied/linked from stage2a/staging/
+### Example `state.json` (`schema_version = 1`, self-consistent with `policy_snapshot`)
+```json
+{
+  "schema_version": 1,
+  "job_id": "tq-0123456789ab",
+  "mode": "fetch",
+  "btih": "0123456789abcdef0123456789abcdef01234567",
+  "title": "SampleRelease",
+  "stage": "downloading",
+  "started_at_utc": "2026-12-16T12:00:00+00:00",
+  "updated_at_utc": "2026-12-16T12:05:12+00:00",
+  "output_dir": "/path/to/clean-media",
+  "total_bytes": 10737418240,
+  "downloaded_bytes": 1610612736,
+  "percent": 15.0,
+  "speed_bps": 7130316,
+  "eta_seconds": 1280,
+  "peers": 14,
+  "seeders": 6,
+  "current_file": null,
+  "resumable": true,
+  "pid": 41234,
+  "policy_snapshot": {
+    "allow_suspicious_siblings": false,
+    "allow_bitmap_subs": false,
+    "max_files": 32,
+    "max_total_bytes": 21474836480,
+    "max_file_bytes": 21474836480,
+    "max_duration_seconds": 43200,
+    "max_srt_bytes": 2097152,
+    "disk_watchdog_slack_bytes": 134217728,
+    "timeout_seconds": 3600,
+    "metadata_timeout_seconds": 120,
+    "bt_stop_timeout_seconds": 120,
+    "keep_quarantine_on_fail": false
+  },
+  "report_path": null,
+  "promoted_files": [],
+  "error": null
+}
 ```
 
----
-
-## 5. Public Interfaces, Container Contracts & CLI
-
-### 5.1 Port Protocols (`ports/`)
-- **`ClockPort`**: `now_utc() -> datetime`, `monotonic() -> float`, `sleep(seconds: float) -> None`.
-- **`IdGeneratorPort`**: `new_job_id() -> str` (`tq-<12-hex>`).
-- **`ProcessRunnerPort`**:
-  - `run(argv: Sequence[str], *, timeout_s: float | None = None, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> ProcessResult`
-  - `spawn(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> RunningProcess` (used by `runtime_aria2.py` to poll disk budget while Phase 1b runs!).
-- **`NetworkPlanePort`**:
-  - `start_netguard(job_id: str, policy: PolicyConfig) -> NetguardHandle`
-  - `verify_netguard_ready(handle: NetguardHandle, timeout_s: float) -> None`
-  - `stop_netguard(handle: NetguardHandle) -> None`
-  - `probe_netguard_isolation(handle: NetguardHandle, blocked_targets: Sequence[tuple[str, int]], allowed_target: tuple[str, int], timeout_s: float) -> dict[str, Any]`
-- **`DownloaderRuntimePort`**:
-  - `build_images(repo_root: Path) -> list[str]`
-  - `fetch_metadata(job_id: str, canonical_magnet: str, meta_dir: Path, netguard: NetguardHandle, policy: PolicyConfig) -> None`
-  - `download_selected(job_id: str, minimal_torrent: Path, selected_indices: tuple[int, ...], dl_dir: Path, netguard: NetguardHandle, policy: PolicyConfig) -> None`
-- **`SandboxVerifierPort`**:
-  - `run_stage2(job_id: str, stage_dir: Path, policy_toml: Path, state_dir: Path, args: Sequence[str], timeout_s: float) -> dict[str, Any]`
-
-### 5.2 CLI Contract (`bin/torrent-quarantine`)
-Exit codes: **`0`** on success, **`2`** on any CLI, policy, security, verification, or runtime failure.
-
-| Subcommand | Arguments & Flags | Behavior |
-|---|---|---|
-| `build` | `[--json]` | Builds all 3 local Podman images (`netguard`, `downloader`, `verifier`). |
-| `fetch` | `<magnet_uri>` `--output-dir <dir>` `[--allow-suspicious-siblings]` `[--allow-bitmap-subs]` `[--max-size <bytes_or_GiB>]` `[--max-files <int>]` `[--timeout <sec>]` `[--metadata-timeout <sec>]` `[--keep-quarantine-on-fail]` `[--sandbox-bin <path>]` `[--work-root <dir>]` `[--json]` | Full Stage 1a -> Preflight -> Minimal Torrent -> Stage 1b (+ Disk Watchdog) -> Host SRT CDR + Stage 2a MKV CDR + Stage 2b Audit -> Atomic Host Promotion + JSON report. |
-| `verify-local` | `<file_or_dir>` `--output-dir <dir>` `[--allow-bitmap-subs]` `[--max-size <bytes_or_GiB>]` `[--max-files <int>]` `[--timeout <sec>]` `[--keep-quarantine-on-fail]` `[--sandbox-bin <path>]` `[--work-root <dir>]` `[--json]` | Copies local `.mkv`/`.srt` without mutating source -> Host SRT CDR + Stage 2a MKV CDR + Stage 2b Audit -> Atomic Host Promotion + JSON report. |
-| `inspect-torrent` | `<torrent_file>` `[--allow-suspicious-siblings]` `[--max-size <bytes_or_GiB>]` `[--max-files <int>]` `[--json]` | Zero-daemon pure-stdlib bencode parse + Preflight Policy Gate dry-run. |
-| `verify` | `[--sandbox-bin <path>]` `[--timeout <sec>]` `[--live-magnet <uri>]` `[--json]` | Runs live container probes `Q1..Q5` (plus optional live Stage 1 `fetch` probe when `--live-magnet` is provided). Exits `0` iff `failed == 0`. |
-
-**Structured JSON Output Contract (`--json`):**
-- Success: `{"schema_version": 1, "ok": true, "command": "...", "data": { ... }}`
-- Error (exit `2`): `{"schema_version": 1, "ok": false, "command": "...", "error": {"code": "...", "message": "...", "details": { ... }}}`
-- Report (`<output_dir>/<job_id>.quarantine-report.json`): `schema_version = 1`, `job_id`, `mode`, `created_at_utc`, `policy`, `preflight` (for `fetch`), `files[]` (host-computed `raw_sha256`, `clean_sha256`, `raw_size_bytes`, `clean_size_bytes`, `promoted_filename`, `kind`, plus ANSI/control-sanitized `stripped_streams`, `converted_subtitles`, `decode_probes`).
+### Single-Line `--progress` Format (`stderr`)
+- `fetching_metadata`: `[1a metadata] fetching .torrent...`
+- `preflight`: `[preflight]   2 mkv, 1 srt (10.0 GiB)`
+- `downloading`: `[1b download] 1.5/10.0 GiB (15.0%) | 6.8 MiB/s | peers 14 (6 seeds) | ETA 21m20s`
+- `paused`: `[paused]      tq-0123456789ab (1.5/10.0 GiB, 15.0%) — resume: torrent-quarantine resume tq-0123456789ab`
+- `stage2a_remux`: `[2a remux]    remuxing 2 file(s)...`
+- `stage2b_audit`: `[2b audit]    auditing 2 file(s)...`
+- `promoting`: `[promote]     3 file(s) -> <output_dir>`
+- `completed`: `[done]        tq-0123456789ab promoted 3 file(s) -> <output_dir>`
+- `failed`: `[failed]      tq-0123456789ab [error_code] sanitized message`
 
 ---
 
-## 6. Steelmanned Trade-Offs (Constitution Art. I.3–I.4)
-
-1. **Rootless Podman + IPv4-only `net-guard` vs. MicroVM (Firecracker/QEMU):** MicroVM adds a dedicated guest kernel against 2-bug chains (parser RCE + unprivileged Linux kernel escape), at high lifecycle/virtiofs complexity. Rootless Podman + `net-guard` + separated Stage 2a/2b `agent-sandbox --net none` closes ~99% of realistic attack surface cleanly and composes with existing host tooling.
-2. **Separated Stage 2a (remux) + Stage 2b (fresh `ffprobe` audit) + host SRT CDR vs. single Stage 2 container:** Separating 2a and 2b adds ~1s per job while preventing a compromised Stage 2a remuxer from self-certifying its own output; running `.srt` CDR purely on the host eliminates container IPC for plain text.
-3. **Lossless CDR remux (`-c:v copy -c:a copy`) vs. full transcode:** Lossless remux runs in seconds with zero quality loss and eliminates container/attachment/font/chapter/metadata/`libass` attack surfaces; compressed codec bitstream exploits remain a documented residual risk (optional transcode mode deferred to v0.2).
-4. **Hard-reject suspicious executable siblings by default (user-locked) vs. silently skipping:** Legitimate media releases rarely bundle executables/scripts; hard-rejecting protects users from decoy/trojan torrents while `--allow-suspicious-siblings` gives an explicit escape hatch.
-
----
-
-## 7. Claim-to-Test Matrix (`S1..S21`) & Live Container Probes (`Q1..Q5`)
-
-### 7.1 Deterministic Offline Suite (`python3 scripts/check_invariants.py`, 0 skips, 0 Podman/network/wall-clock)
+## 5. Claim-to-Test Matrix (`S22..S31`) & Live Gate (`Q1..Q5` + `Q6`)
 
 | ID | Invariant(s) | Verification Claim | Test Module |
 |---|---|---|---|
-| `S1` | `I1, I3` | Strict bencode decodes valid single/multi-file `.torrent` dicts, computes exact `SHA-1(info)` over raw bytes matching `btih`, and re-encodes minimal `{info, announce-list}` torrent deterministically preserving exact `SHA-1(info)`. | `tests/test_bencode.py` |
-| `S2` | `I3` | Bencode rejects depth `> 32`, item count `> cap`, size `> cap`, leading zeros (`i01e`/`i-0e`), trailing garbage, truncated input, unsorted/non-byte dict keys. | `tests/test_bencode.py` |
-| `S3` | `I3, I4` | Magnet parser accepts hex/base32 `btih`, rejects `btmh`-only magnets, allows real-world `dn=` quotes/spaces, strips `xs=`/`as=`/`ws=`, validates `http`/`https`/`udp` trackers, and rebuilds canonical `magnet:?xt=urn:btih:...`. | `tests/test_preflight.py` |
-| `S4` | `I4, I9` | Path validator checks `info.name`, `name.utf-8`, `path`, and `path.utf-8` (rejecting mismatches), rejects empty/absolute/`..`/backslashes/drive prefixes/control/BiDi/depth/length/case-folded duplicates; flat sanitizer disambiguates collisions. | `tests/test_preflight.py` |
-| `S5` | `I4` | Preflight hard-rejects every one of the 35 suspicious extensions (case-insensitive, incl. `.mkv.exe`) by default, and allows selection when `allow_suspicious_siblings=True`. | `tests/test_preflight.py` |
-| `S6` | `I3, I4` | Preflight selects only `.mkv`/`.srt` indices (skipping `.nfo`/`.txt`/`.jpg`), fails closed on 0 `.mkv`, `> max_files`, `> max_total_bytes`, `btih` mismatch, or v2-only torrents without v1 file list. | `tests/test_preflight.py` |
-| `S7` | `I7` | `media_policy` validates EBML magic `1A 45 DF A3`, `matroska` format, duration/resolution bounds, and video/audio codec allowlists (incl. `dts`, `truehd`, `pcm_*`). | `tests/test_media_and_srt.py` |
-| `S8` | `I7` | `plan_mkv_cdr` builds explicit positive `-map 0:<idx>` argv with `-map_metadata -1 -map_metadata:s -1 -map_chapters -1` (no redundant `-map -0:t`/`-dn`), strips attachments & `attached_pic`, converts `ass`/`ssa` -> `srt`, drops bitmap subs by default and keeps iff `allow_bitmap_subs=True`. | `tests/test_media_and_srt.py` |
-| `S9` | `I7` | `verify_post_cdr_probe` rejects any output containing attachments, `attached_pic`, data streams, chapters, `ass`/`ssa`, unexpected global/per-stream tags, or non-allowlisted codecs; deduplicates decode smoke-test timestamps. | `tests/test_media_and_srt.py` |
-| `S10` | `I8` | Host `srt.py` accepts valid UTF-8 (with/without BOM, `\r\n`/`\n`), re-emits canonical `\n` SRT, and rejects `> 2 MiB`, invalid UTF-8, NUL/control/BiDi chars, malformed timestamps, `start > end`, or 0 cues. | `tests/test_media_and_srt.py` |
-| `S11` | `I5, I6, I9` | Host `lstat` walk rejects symlinks/FIFOs; streaming SHA-256 detects raw mutation; `policy.toml` writer validates exact TOML body + `0600` mode and fails closed if inside `stage_dir`; `safe_rmtree` deletes `0000`/`0555` attacker dirs cleanly. | `tests/test_promotion.py` |
-| `S12` | `I9` | Atomic temp + `fsync` + `os.link` promotion refuses to clobber existing targets, rolls back partial multi-file promotion on error, sets `0644`, rejects unexpected staging files/symlinks/non-EBML bytes, sanitizes worker strings, and writes report last. | `tests/test_promotion.py` |
-| `S13` | `I3, I5, I6, I9` | `pipeline.fetch_magnet` (with fakes) runs canonical magnet -> 1a -> exact-1-torrent check -> preflight -> minimal `.torrent` rebuild -> 1b -> teardown-before-read -> bit-boundary isolation -> host SRT CDR + Stage 2a remux + Stage 2b audit -> raw-hash check -> atomic promotion -> `<job_dir>` wipe. | `tests/test_pipeline.py` |
-| `S14` | `I2, I5, I6, I9` | `pipeline.fetch_magnet` & `verify_local` enforce teardown-before-read, abort with zero promotion on raw-hash tampering or Stage 2b audit failure, wipe `<job_dir>` on failure by default, retain `0700` iff `keep_quarantine_on_fail=True`. | `tests/test_pipeline.py` |
-| `S15` | `I6, I8, I9` | `pipeline.verify_local` handles single file or directory of `.mkv`/`.srt` without mutating caller sources and fails closed on symlinks or unsupported inputs. | `tests/test_pipeline.py` |
-| `S16` | `I2` | `runtime_netguard` asserts exact golden Podman argvs (`pasta:-4,--no-map-gw,--map-host-loopback,none`, `--dns`, `--cap-drop=ALL --cap-add=NET_ADMIN`, `mode=1777` tmpfs), enforces `nft list table ip netguard` readiness check, cleans up in `finally`; static lint verifies `images/netguard/egress.nft` contains every required CIDR and `policy drop` on `forward`. | `tests/test_adapters.py` |
-| `S17` | `I2, I3` | `runtime_aria2` asserts exact golden Podman argvs (`--network container:<ng>`, `--userns=keep-id`, `--cap-drop=ALL`, `:ro` minimal torrent mount, no redundant flags), polls `dl/` disk budget via injected `ClockPort` and kills container on breach, cleans up in `finally`. | `tests/test_adapters.py` |
-| `S18` | `I5` | `sandbox_agent_cli` enforces binary discovery (`--sandbox-bin` -> `AGENT_SANDBOX_BIN` -> `PATH`), passes `--net none` and out-of-workspace `--policy`/`--state-dir`, runs `down` in `finally`, fails closed on missing binary or non-zero exit. | `tests/test_adapters.py` |
-| `S19` | `I7` | `verifier_worker` (with fake `ffprobe`/`ffmpeg`) tests both `mode="remux"` (Stage 2a: clean MKV, ASS+attachment MKV, decode smoke failure) and `mode="audit"` (Stage 2b: pass + tag/attachment rejection). | `tests/test_verifier_worker.py` |
-| `S20` | `I1` | CLI (`cli.py` + `__main__.py`) tests all 5 subcommands (`build`, `fetch`, `verify-local`, `inspect-torrent`, `verify`), exit codes `0`/`2`, and `--json` envelopes via fakes. | `tests/test_cli_and_verify.py` |
-| `S21` | `I1` | `verify_suite` (with fakes) passes iff `failed == 0`, fails closed on any failed probe, and README CLI examples parse cleanly against `cli.build_parser()` (Art. IV.3). | `tests/test_cli_and_verify.py` |
-
-### 7.2 Live Container Probes (`bin/torrent-quarantine verify`, real rootless Podman + `agent-sandbox`)
-
-| Probe | Invariant(s) | Live Runtime Verification |
-|---|---|---|
-| `Q1` | `I2` | Starts real IPv4-only `net-guard`, verifies `table ip netguard` active, then launches `--network container:<net-guard>` `--cap-drop=ALL` probe verifying: **(a) negative controls:** TCP to host-bound ephemeral listener on `127.0.0.1`, RFC1918 (`10.0.0.1`, `192.168.0.1`, plus host LAN IP if RFC1918), and link-local (`169.254.169.254`) fail/drop; **(b) privilege drop:** `nft flush ruleset` fails with permission error; **(c) positive control:** DNS lookup + public TCP connect (e.g. `1.1.1.1:443`) succeeds through `net-guard`. |
-| `Q2` | `I5, I6` | Starts Stage 2 via real `agent-sandbox up/exec/down --net none`, confirms zero non-loopback routes, `--read-only` rootfs blocks writes to `/opt/tq`, and simulated raw-file tampering triggers host SHA-256 rejection with zero promotion. |
-| `Q3` | `I7, I8, I9` | Generates synthetic clean `.mkv` (via verifier image inside `--net none`) + clean `.srt`, runs `verify-local` (exercising Stage 2a + Stage 2b + host SRT CDR), confirms promoted `.mkv`/`.srt` (`0644`), valid JSON report, and wiped `<job_dir>`. |
-| `Q4` | `I7, I9` | Generates synthetic weaponized `.mkv` with `ass` subtitle + embedded font attachment + `attached_pic` cover art + chapter + global & per-stream metadata tags, runs `verify-local`, confirms promoted `.mkv` passes independent `ffprobe` with 0 attachments, 0 `attached_pic`, 0 data streams, 0 chapters, 0 `ass`/`ssa`, 1 `subrip` stream, and zero user metadata tags. |
-| `Q5` | `I4, I7, I8, I9` | Feeds (a) truncated/non-EBML fake `.mkv`, (b) NUL/BiDi-polluted `.srt`, and (c) `.torrent` containing an `.exe` sibling; confirms exit code `2`, zero files promoted to `<output_dir>`, and automatic `<job_dir>` cleanup. |
+| `S22` | `I12` | `domain/progress.py` parses `aria2c` lines across `B`..`PiB`, `CN`/`SD`/`DL`/`UL`, compound `ETA`, scans backward over tails, rejects garbage, clamps %, and formats every stage cleanly omitting `None` segments. | `tests/test_progress_and_state.py` |
+| `S23` | `I11` | `domain/job_state.py` validates `job_id`, round-trips `JobState` & `PolicySnapshot` (`schema_version=1`), strips ANSI/control/BiDi, rejects bad stages/schema/negative counts/invalid `btih`, and validates the spec's own JSON example. | `tests/test_progress_and_state.py` |
+| `S24` | `I11` | `FileJobStateStore` writes `state.json`/`history/`/`.pause-requested` atomically (`0600`), enforces `flock` (`acquire_job_lock` blocks second concurrent caller with `job_already_running`; `is_job_locked` reflects live/released lock without creating `.lock`), rejects symlinks & `> 1 MiB` files, and reads only top `N` history files by `mtime`. | `tests/test_progress_and_state.py` |
+| `S25` | `I12` | `StderrProgressRenderer` writes only to `stderr`, uses `\r\x1b[2K` + width truncation + final `\n` on TTY, zero ANSI/CR on non-TTY, throttles via `ClockPort`, flushes stage transitions immediately, strips ANSI/control/BiDi. | `tests/test_progress_renderer.py` |
+| `S26` | `I11, I13` | `status` returns empty list on missing `work_root`, lists active/paused/history deduplicated newest-first, caps history at 20 (`--all` uncapped), uses `flock` `is_job_locked` for `stale` & `effective_resumable`, fails closed on `--job` missing or symlinks. | `tests/test_job_control.py` |
+| `S27` | `I11, I14` | `pause` writes `.pause-requested` & sets `state.json` to `paused` **before** calling `stop_job_containers`, preserves `0700` `<job_dir>`, is idempotent on already-`paused`, rejects non-pausable stages; cooperative Stage 1b honors `.pause-requested` without overwriting `paused`, writing `history/`, or wiping `<job_dir>`. | `tests/test_job_control.py` |
+| `S28` | `I11, I14` | `KeyboardInterrupt` in Stage 1b auto-pauses (masks secondary signals, stops containers, keeps `0700` `<job_dir>`, exits `JobPausedError`); interrupt in Stage 1a/2 writes `job_interrupted` to `history/` and cleans up; history-write failure never masks primary error or skips cleanup; `cancel` rejects live locked jobs (`job_running`), `promoting` jobs (`job_promoting_ambiguous`), and terminal jobs, and cleanly cancels paused/stale jobs. | `tests/test_job_control.py` |
+| `S29` | `I11, I15` | `resume_job` happy path (acquires `.lock`, re-verifies `btih` + preflight + `dl/`, runs `download_selected_observed(resume=True)`, completes shared Stage 2a/2b/SRT/promotion, writes `history/`, wipes `<job_dir>`) AND fails closed on: locked/running job, non-resumable stage, `btih` tamper, symlink/FIFO in `dl/`, `dl/` budget overrun, pre-planted `stage2a/staging`. | `tests/test_job_control.py` |
+| `S30` | `I12, I14, I15` | `SubprocessProcess.peek_stdout_tail()` immediately observes `< 200` bytes written by a still-running child (proving non-blocking binary `os.read` drain!) + drains `> 300 KiB` without deadlock; `aria2_control` emits golden resume argv (`--continue=true --auto-file-renaming=false --check-integrity=true` + v0.1 hardening flags), parses `aria2c` progress with disk fallback, honors `should_pause`, and `PodmanContainerController` stops all 3 job container names. | `tests/test_v02_adapters_and_cli.py` |
+| `S31` | `I11, I12, I16` | CLI end-to-end tests: `fetch --progress --json` & `verify-local --progress --json` emit pure JSON on `stdout` + progress on `stderr` + `history/`; `status`, `pause`, `resume`, `cancel` exit codes `0`/`2` & JSON envelopes; `job_paused` exit `2`; README v0.2 CLI examples parse cleanly via `cli.build_parser()`. | `tests/test_v02_adapters_and_cli.py` |
 
 ---
 
-## 8. Loop A Implementation Slices (`<= 3` Core Modules per Slice)
+## 6. Loop A Implementation Slices (`<= 2–3` Core Modules per Slice)
 
-Every slice must pass `python3 scripts/check_invariants.py` with 0 errors, 0 warnings, and 0 skips before advancing:
-
-1. **Slice 1 — Domain Primitives & Strict Bencode (`domain/errors.py`, `domain/models.py`, `domain/bencode.py`):**
-   - Plus `domain/__init__.py` and `tests/test_bencode.py` (`S1`, `S2`).
-2. **Slice 2 — Magnet Builder, Path/`.utf-8` Hygiene & Preflight Gate (`domain/magnet.py`, `domain/paths.py`, `domain/torrent_policy.py`):**
-   - Plus `tests/test_preflight.py` (`S3`, `S4`, `S5`, `S6`).
-3. **Slice 3 — MKV CDR Policy & Host SRT Sanitizer (`domain/media_policy.py`, `domain/srt.py`):**
-   - Plus `tests/test_media_and_srt.py` (`S7`, `S8`, `S9`, `S10`).
-4. **Slice 4 — Ports & Host Promotion/Hygiene (`ports/system.py`, `ports/runtime.py`, `services/promotion.py`):**
-   - Plus `ports/__init__.py`, `services/__init__.py`, and `tests/test_promotion.py` (`S11`, `S12`).
-5. **Slice 5 — Pipeline Orchestration Service (`services/pipeline.py`):**
-   - Plus `tests/test_pipeline.py` (`S13`, `S14`, `S15`).
-6. **Slice 6a — Stage 1 & Stage 2 Adapters (`adapters/system_std.py`, `adapters/runtime_netguard.py`, `adapters/runtime_aria2.py`, `adapters/sandbox_agent_cli.py`):**
-   - Split cleanly: **Slice 6a1** (`adapters/__init__.py`, `adapters/system_std.py`, `adapters/runtime_netguard.py`, `images/netguard/egress.nft`, `images/netguard/entrypoint.sh`, `images/netguard.Containerfile`) + **Slice 6a2** (`adapters/runtime_aria2.py`, `adapters/sandbox_agent_cli.py`, `images/downloader.Containerfile`) with `tests/test_adapters.py` (`S16`, `S17`, `S18`).
-7. **Slice 6b — Stage 2 Verifier Worker & Verifier Image (`adapters/verifier_worker.py`, `images/verifier.Containerfile`, `images/verifier_entrypoint.py`):**
-   - Plus `tests/test_verifier_worker.py` (`S19`).
-8. **Slice 7 — Live Verification Suite, CLI & README (`services/verify_suite.py`, `cli.py`, `__main__.py`, `README.md`):**
-   - Plus `tests/test_cli_and_verify.py` (`S20`, `S21`).
-9. **Post-Loop A Acceptance Gate:** Run `bin/torrent-quarantine build` and `bin/torrent-quarantine verify --json` on live rootless Podman + `agent-sandbox`, requiring `ok: true` and `0` probe failures across `Q1..Q5`.
+1. **Slice 1 — Domain Job State, Errors & `aria2c` Progress (`domain/errors.py`, `domain/job_state.py`, `domain/progress.py`, `domain/__init__.py`):**
+   - Plus `tests/test_progress_and_state.py` (`S22`, `S23`).
+2. **Slice 2 — v0.2 Ports & Filesystem State Store (`ports/system.py`, `ports/runtime.py`, `ports/state.py`, `ports/__init__.py`, `adapters/state_store_fs.py`):**
+   - Plus `S24` in `tests/test_progress_and_state.py`.
+3. **Slice 3 — Non-Blocking Binary Pipe Drain & Single-Line `stderr` Renderer (`adapters/system_std.py`, `adapters/progress_stderr.py`):**
+   - Plus `tests/test_progress_renderer.py` (`S25`) and live sub-8 KiB `peek_stdout_tail()` test in `tests/test_v02_adapters_and_cli.py` (`S30` part 1).
+4. **Slice 4 — Stage 1 Observed/Resumable Adapter & Container Controller (`adapters/aria2_control.py`, `adapters/runtime_aria2.py`, `adapters/runtime_netguard.py`, `adapters/__init__.py`):**
+   - Plus `S30` part 2 in `tests/test_v02_adapters_and_cli.py`.
+5. **Slice 5 — Pipeline Lifecycle Tracking & Shared Post-Stage-1b Tail (`services/job_lifecycle.py`, `services/pipeline.py`):**
+   - Keeps `pipeline.py <= 485`; adds `JobTracker`, `state.json` 2s write throttle, signal masking during pause & promotion, `history/` writes, and shared `_isolate_and_promote_fetched_files`.
+   - Plus Stage 1b/1a interrupt & history-resilience tests in `tests/test_job_control.py` (`S28` part 1).
+6. **Slice 6 — Job Control Service (`services/job_control.py`, `services/__init__.py`):**
+   - Implements `list_jobs_status`, `get_job_status`, `pause_job`, `resume_job`, `cancel_job`.
+   - Plus `S26`, `S27`, `S28` part 2, `S29` in `tests/test_job_control.py`.
+7. **Slice 7 — CLI Integration, Version `0.2.0` & Docs (`cli.py`, `README.md`, `pyproject.toml`, `src/torrent_quarantine/__init__.py`, `tests/test_scaffold.py`):**
+   - Wires `--progress`, `status`, `pause`, `resume`, `cancel`, `SIGTERM` handling, and `S31` in `tests/test_v02_adapters_and_cli.py`.
+8. **Post-Loop A Acceptance Gate:** `python3 scripts/check_invariants.py` (0 errors/warnings/skips), `bin/torrent-quarantine verify --json` (`Q1..Q5` 5/5 passing), and live `Q6` (`verify-local --progress --json` -> `status --json` + live `aria2c` pause/status/cancel smoke).
