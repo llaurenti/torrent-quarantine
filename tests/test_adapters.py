@@ -950,5 +950,36 @@ class TestAgentSandboxCliAdapterS18(unittest.TestCase):
             self.assertEqual(ctx_down.exception.code, "sandbox_down_failed")
 
 
+class TestSubprocessRunnerSpawnDrain(unittest.TestCase):
+    """Regression test: spawned child emitting >64 KiB to stdout/stderr must never deadlock poll()."""
+
+    def test_spawn_drains_large_stdout_and_stderr_while_polling(self) -> None:
+        import sys
+        import time
+
+        from torrent_quarantine.adapters.system_std import SubprocessRunner
+
+        script = (
+            "import sys; "
+            "sys.stdout.write('O' * (300 * 1024) + 'END_OUT'); sys.stdout.flush(); "
+            "sys.stderr.write('E' * (300 * 1024) + 'END_ERR'); sys.stderr.flush()"
+        )
+        runner = SubprocessRunner()
+        proc = runner.spawn([sys.executable, "-c", script])
+        deadline = time.monotonic() + 5.0
+        while proc.poll() is None:
+            if time.monotonic() >= deadline:
+                proc.kill()
+                proc.wait(timeout_s=2.0)
+                self.fail("spawned child deadlocked on un-drained stdout/stderr pipes")
+            time.sleep(0.01)
+        result = proc.wait(timeout_s=2.0)
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(result.stdout.endswith("END_OUT"))
+        self.assertTrue(result.stderr.endswith("END_ERR"))
+        self.assertLessEqual(len(result.stdout), 256 * 1024)
+        self.assertLessEqual(len(result.stderr), 256 * 1024)
+
+
 if __name__ == "__main__":
     unittest.main()

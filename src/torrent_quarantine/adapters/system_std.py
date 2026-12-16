@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+from collections import deque
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TextIO
 
 from torrent_quarantine.domain.models import ProcessResult
+
+_MAX_DRAIN_CHARS = 256 * 1024
+_DRAIN_CHUNK_CHARS = 8192
 
 
 class SystemClock:
@@ -37,12 +43,59 @@ class UuidIdGenerator:
         return f"tq-{uuid.uuid4().hex[:12]}"
 
 
+class _StreamDrainer:
+    """Continuously drain a child text pipe into a bounded tail buffer."""
+
+    def __init__(self, stream: TextIO | None, *, max_chars: int = _MAX_DRAIN_CHARS) -> None:
+        self._stream = stream
+        self._max_chars = max_chars
+        self._chunks: deque[str] = deque()
+        self._buffered_chars = 0
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        if stream is not None:
+            self._thread = threading.Thread(target=self._drain, daemon=True)
+            self._thread.start()
+
+    def _drain(self) -> None:
+        stream = self._stream
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(_DRAIN_CHUNK_CHARS)
+                if not chunk:
+                    break
+                with self._lock:
+                    self._chunks.append(chunk)
+                    self._buffered_chars += len(chunk)
+                    while self._buffered_chars > self._max_chars and self._chunks:
+                        dropped = self._chunks.popleft()
+                        self._buffered_chars -= len(dropped)
+        except OSError:
+            pass  # allow-silent-except: pipe may close concurrently when child is killed
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass  # allow-silent-except: ignore close race on terminated child pipe
+
+    def collect(self, *, join_timeout_s: float = 2.0) -> str:
+        if self._thread is not None:
+            self._thread.join(timeout=join_timeout_s)
+        with self._lock:
+            text = "".join(self._chunks)
+        return text[-self._max_chars :] if len(text) > self._max_chars else text
+
+
 class SubprocessProcess:
     """Spawned child process handle implementing ``RunningProcess``."""
 
     def __init__(self, proc: subprocess.Popen[str], argv: tuple[str, ...]) -> None:
         self._proc = proc
         self._argv = argv
+        self._stdout_drain = _StreamDrainer(proc.stdout)
+        self._stderr_drain = _StreamDrainer(proc.stderr)
 
     @property
     def pid(self) -> int:
@@ -54,14 +107,15 @@ class SubprocessProcess:
         return self._proc.poll()
 
     def wait(self, timeout_s: float | None = None) -> ProcessResult:
-        """Wait for the process to exit and return captured stdout/stderr."""
-        stdout, stderr = self._proc.communicate(timeout=timeout_s)
-        returncode = self._proc.returncode
+        """Wait for the process to exit and return bounded drained stdout/stderr."""
+        returncode = self._proc.wait(timeout=timeout_s)
+        stdout = self._stdout_drain.collect()
+        stderr = self._stderr_drain.collect()
         return ProcessResult(
             argv=self._argv,
             returncode=0 if returncode is None else returncode,
-            stdout=stdout or "",
-            stderr=stderr or "",
+            stdout=stdout,
+            stderr=stderr,
         )
 
     def terminate(self) -> None:
