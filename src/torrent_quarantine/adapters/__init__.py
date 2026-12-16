@@ -38,6 +38,14 @@ from torrent_quarantine.adapters.sandbox_agent_cli import (
     build_sandbox_up_argv,
     discover_sandbox_binary,
 )
+from torrent_quarantine.adapters.state_store_fs import (
+    HISTORY_DIRNAME,
+    LOCK_FILENAME,
+    MAX_STATE_FILE_BYTES,
+    PAUSE_FLAG_FILENAME,
+    STATE_FILENAME,
+    FileJobStateStore,
+)
 from torrent_quarantine.adapters.system_std import (
     SubprocessProcess,
     SubprocessRunner,
@@ -67,6 +75,10 @@ __all__ = [
     "DEFAULT_SMOKE_TIMEOUT_SECONDS",
     "DOWNLOADER_TMPFS_RUN",
     "DOWNLOADER_TMPFS_TMP",
+    "FileJobStateStore",
+    "HISTORY_DIRNAME",
+    "LOCK_FILENAME",
+    "MAX_STATE_FILE_BYTES",
     "NETGUARD_CPUS",
     "NETGUARD_DNS_SERVERS",
     "NETGUARD_MEMORY",
@@ -74,10 +86,12 @@ __all__ = [
     "NETGUARD_PIDS_LIMIT",
     "NETGUARD_TMPFS_RUN",
     "NETGUARD_TMPFS_TMP",
+    "PAUSE_FLAG_FILENAME",
     "PodmanAria2Adapter",
     "PodmanNetguardAdapter",
     "REQUIRED_EGRESS_CIDRS",
     "REQUIRED_READY_CIDRS",
+    "STATE_FILENAME",
     "SubprocessProcess",
     "SubprocessRunner",
     "SystemClock",

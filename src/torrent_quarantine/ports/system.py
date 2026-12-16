@@ -63,6 +63,15 @@ class RunningProcess(Protocol):
 
 
 @runtime_checkable
+class PeekableRunningProcess(RunningProcess, Protocol):
+    """RunningProcess extension exposing non-blocking stdout tail inspection."""
+
+    def peek_stdout_tail(self, max_chars: int = 8192) -> str:
+        """Return up to ``max_chars`` of the latest captured stdout without blocking."""
+        ...
+
+
+@runtime_checkable
 class ProcessRunnerPort(Protocol):
     """Subprocess execution boundary supporting synchronous runs and background spawns."""
 

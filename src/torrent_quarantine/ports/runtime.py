@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from torrent_quarantine.domain.models import NetguardHandle, PolicyConfig
+from torrent_quarantine.domain.progress import DownloadProgressSample
 
 
 @runtime_checkable
@@ -65,6 +66,37 @@ class DownloaderRuntimePort(Protocol):
         policy: PolicyConfig,
     ) -> None:
         """Run Phase 1b selected-file download with disk watchdog and tear down before return."""
+        ...
+
+
+@runtime_checkable
+class ObservableDownloaderPort(DownloaderRuntimePort, Protocol):
+    """DownloaderRuntimePort extension adding Stage 1b progress observation, pause, and resume."""
+
+    def download_selected_observed(
+        self,
+        job_id: str,
+        minimal_torrent: Path,
+        selected_indices: tuple[int, ...],
+        dl_dir: Path,
+        netguard: NetguardHandle,
+        policy: PolicyConfig,
+        *,
+        expected_total_bytes: int | None = None,
+        resume: bool = False,
+        on_progress: Callable[[DownloadProgressSample], None] | None = None,
+        should_pause: Callable[[], bool] | None = None,
+    ) -> None:
+        """Run observed/resumable Phase 1b download with progress callbacks and pause checks."""
+        ...
+
+
+@runtime_checkable
+class ContainerControlPort(Protocol):
+    """Stage 1 container lifecycle control boundary for pause, resume, and cancel."""
+
+    def stop_job_containers(self, job_id: str, *, timeout_s: int = 5) -> list[str]:
+        """Best-effort stop and remove all Stage 1 containers belonging to ``job_id``."""
         ...
 
 
