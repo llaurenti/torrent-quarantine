@@ -1,5 +1,18 @@
 """Use-case services layer for torrent-quarantine (imports: stdlib, domain, ports)."""
 
+from torrent_quarantine.services.job_control import (
+    DEFAULT_HISTORY_LIMIT,
+    CancelJobResult,
+    JobStatusListResult,
+    PauseJobResult,
+    ResumePreconditions,
+    cancel_job,
+    get_job_status,
+    list_jobs_status,
+    pause_job,
+    resume_job,
+    verify_resume_preconditions,
+)
 from torrent_quarantine.services.job_lifecycle import (
     STATE_WRITE_INTERVAL_SECONDS,
     JobTracker,
@@ -40,23 +53,33 @@ from torrent_quarantine.services.verify_suite import (
 )
 
 __all__ = [
+    "CancelJobResult",
+    "DEFAULT_HISTORY_LIMIT",
+    "JobStatusListResult",
     "JobTracker",
+    "PauseJobResult",
     "PipelineResult",
     "ProbeResult",
     "PromotionItem",
     "PromotionResult",
+    "ResumePreconditions",
     "STATE_WRITE_INTERVAL_SECONDS",
     "VerifySuiteResult",
+    "cancel_job",
     "compute_file_sha256",
     "defer_interrupt_signals",
     "fetch_magnet",
+    "get_job_status",
     "inspect_torrent",
     "isolate_and_promote_fetched_files",
     "lifecycle_scope",
+    "list_jobs_status",
     "lstat_regular_file",
     "mask_interrupt_signals",
+    "pause_job",
     "promote_files_atomically",
     "render_sandbox_policy_toml",
+    "resume_job",
     "run_stage1b_download",
     "run_verify_suite",
     "safe_rmtree",
@@ -68,6 +91,7 @@ __all__ = [
     "verify_file_sha256",
     "verify_local",
     "verify_regular_file_no_symlinks",
+    "verify_resume_preconditions",
     "walk_regular_files_no_symlinks",
     "write_sandbox_policy_toml",
 ]

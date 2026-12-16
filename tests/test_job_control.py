@@ -1,4 +1,4 @@
-"""Tests for job lifecycle tracking, signal guards, and S28 part 1 pause/interrupt semantics."""
+"""Tests for job lifecycle tracking, signal guards, and job control (S26, S27, S28, S29)."""
 
 from __future__ import annotations
 
@@ -15,25 +15,36 @@ from typing import Any
 from torrent_quarantine.adapters import FileJobStateStore
 from torrent_quarantine.domain import (
     EBML_MAGIC,
+    SCHEMA_VERSION,
     ContainerRuntimeError,
     DownloadProgressSample,
+    JobControlError,
     JobPausedError,
     JobStage,
     JobState,
     JobStateError,
     NetguardHandle,
+    PathSecurityError,
     PolicyConfig,
+    PolicySnapshot,
     PreflightPolicyError,
     ProgressEvent,
+    PromotionError,
     bencode,
     parse_torrent_bytes,
 )
 from torrent_quarantine.services import (
     JobTracker,
+    cancel_job,
     defer_interrupt_signals,
     fetch_magnet,
+    get_job_status,
+    list_jobs_status,
     mask_interrupt_signals,
+    pause_job,
+    resume_job,
     verify_local,
+    verify_resume_preconditions,
 )
 
 SAMPLE_MKV_RAW = EBML_MAGIC + b"\x9f\x42\x86\x81\x01RAW_MKV_PAYLOAD"
@@ -560,6 +571,522 @@ class JobLifecycleTests(unittest.TestCase):
                 finished_critical_section = True
         self.assertTrue(finished_critical_section)
         self.assertIs(signal.getsignal(signal.SIGINT), original)
+
+
+class FakeContainerController:
+    def __init__(self, *, on_stop: Callable[[str, int], None] | None = None) -> None:
+        self._on_stop = on_stop
+        self.calls: list[tuple[str, int]] = []
+
+    def stop_job_containers(self, job_id: str, *, timeout_s: int = 5) -> list[str]:
+        self.calls.append((job_id, timeout_s))
+        if self._on_stop is not None:
+            self._on_stop(job_id, timeout_s)
+        return [f"tq-dl-fetch-{job_id}", f"tq-netguard-{job_id}"]
+
+
+def _make_job_state(
+    job_id: str,
+    *,
+    stage: JobStage,
+    output_dir: Path,
+    btih: str | None = "a" * 40,
+    mode: str = "fetch",
+    updated_at_utc: str = "2026-12-16T12:00:00+00:00",
+    resumable: bool = False,
+    pid: int | None = 4242,
+    policy: PolicyConfig | None = None,
+    error: dict[str, Any] | None = None,
+) -> JobState:
+    cfg = policy if policy is not None else PolicyConfig()
+    return JobState(
+        schema_version=SCHEMA_VERSION,
+        job_id=job_id,
+        mode=mode,  # type: ignore[arg-type]
+        btih=btih,
+        title=f"Title-{job_id}",
+        stage=stage,
+        started_at_utc="2026-12-16T11:00:00+00:00",
+        updated_at_utc=updated_at_utc,
+        output_dir=str(output_dir),
+        policy_snapshot=PolicySnapshot.from_policy_config(cfg),
+        total_bytes=len(SAMPLE_MKV_RAW),
+        downloaded_bytes=8,
+        percent=30.0,
+        speed_bps=2048 if stage == JobStage.DOWNLOADING else None,
+        eta_seconds=10 if stage == JobStage.DOWNLOADING else None,
+        resumable=resumable,
+        pid=pid,
+        error=error,
+    )
+
+
+def _seed_resumable_job(
+    store: FileJobStateStore,
+    job_id: str,
+    output_dir: Path,
+    *,
+    stage: JobStage = JobStage.PAUSED,
+    policy: PolicyConfig | None = None,
+    updated_at_utc: str = "2026-12-16T12:00:00+00:00",
+    torrent_name: bytes = b"movie.mkv",
+    partial_bytes: bytes = SAMPLE_MKV_RAW[:8],
+) -> tuple[bytes, str, Path]:
+    torrent_bytes, btih = _make_single_mkv_torrent(name=torrent_name)
+    job_dir = store.job_dir(job_id)
+    (job_dir / "meta-clean").mkdir(parents=True, exist_ok=True)
+    (job_dir / "dl").mkdir(parents=True, exist_ok=True)
+    os.chmod(job_dir, 0o700)
+    (job_dir / "meta-clean" / "job.torrent").write_bytes(torrent_bytes)
+    if partial_bytes:
+        (job_dir / "dl" / torrent_name.decode("utf-8")).write_bytes(partial_bytes)
+    state = _make_job_state(
+        job_id,
+        stage=stage,
+        output_dir=output_dir,
+        btih=btih,
+        updated_at_utc=updated_at_utc,
+        resumable=True,
+        pid=None if stage == JobStage.PAUSED else 9999,
+        policy=policy,
+    )
+    store.write_active_state(state)
+    return torrent_bytes, btih, job_dir
+
+
+class JobControlStatusTests(unittest.TestCase):
+    """S26: Read-only status discovery, flock stale detection, history cap, and symlink guards."""
+
+    def test_status_missing_work_root_returns_empty_without_creating_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp) / "nonexistent-work"
+            store = FileJobStateStore(work_root)
+            result = list_jobs_status(store)
+            self.assertEqual(result.jobs, ())
+            self.assertEqual(result.history_total, 0)
+            self.assertFalse(result.history_truncated)
+            self.assertFalse(work_root.exists())
+
+    def test_status_deduplicates_sorts_newest_first_and_detects_flock_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            store = FileJobStateStore(work_root)
+
+            # 1. Live locked downloading job
+            _seed_resumable_job(store, "tq-live01", output_dir, stage=JobStage.DOWNLOADING, updated_at_utc="2026-12-16T12:03:00+00:00")
+            # 2. Stale unlocked downloading job with valid artifacts
+            _seed_resumable_job(store, "tq-stale01", output_dir, stage=JobStage.DOWNLOADING, updated_at_utc="2026-12-16T12:02:00+00:00")
+            # 3. Paused job with valid artifacts
+            _seed_resumable_job(store, "tq-paused01", output_dir, stage=JobStage.PAUSED, updated_at_utc="2026-12-16T12:04:00+00:00")
+            # 4. Paused job missing dl/ -> effective_resumable must be False
+            _, _, missing_dl_dir = _seed_resumable_job(store, "tq-nodl01", output_dir, stage=JobStage.PAUSED, updated_at_utc="2026-12-16T12:01:00+00:00")
+            (missing_dl_dir / "dl" / "movie.mkv").unlink()
+            (missing_dl_dir / "dl").rmdir()
+            # 5. Stale stage2a job -> stale=True, effective_resumable=False
+            store.write_active_state(
+                _make_job_state("tq-st2a01", stage=JobStage.STAGE2A_REMUX, output_dir=output_dir, updated_at_utc="2026-12-16T12:00:30+00:00")
+            )
+            # 6. Duplicate history entry for tq-paused01 (must be deduplicated in favor of active) + unique history job
+            store.write_history_state(
+                _make_job_state("tq-paused01", stage=JobStage.COMPLETED, output_dir=output_dir, updated_at_utc="2026-12-16T11:59:00+00:00", pid=None)
+            )
+            store.write_history_state(
+                _make_job_state("tq-hist01", stage=JobStage.COMPLETED, output_dir=output_dir, updated_at_utc="2026-12-16T12:05:00+00:00", pid=None)
+            )
+
+            with store.acquire_job_lock("tq-live01"):
+                result = list_jobs_status(store)
+                ids = [view.state.job_id for view in result.jobs]
+                self.assertEqual(ids, ["tq-hist01", "tq-paused01", "tq-live01", "tq-stale01", "tq-nodl01", "tq-st2a01"])
+                by_id = {view.state.job_id: view for view in result.jobs}
+
+                self.assertEqual(by_id["tq-live01"].source, "active")
+                self.assertTrue(by_id["tq-live01"].locked)
+                self.assertFalse(by_id["tq-live01"].stale)
+                self.assertFalse(by_id["tq-live01"].effective_resumable)
+
+                self.assertFalse(by_id["tq-stale01"].locked)
+                self.assertTrue(by_id["tq-stale01"].stale)
+                self.assertTrue(by_id["tq-stale01"].effective_resumable)
+                # Read-only check: probing stale job must NOT create .lock
+                self.assertFalse((work_root / "tq-stale01" / ".lock").exists())
+
+                self.assertEqual(by_id["tq-paused01"].source, "active")
+                self.assertFalse(by_id["tq-paused01"].stale)
+                self.assertTrue(by_id["tq-paused01"].effective_resumable)
+
+                self.assertFalse(by_id["tq-nodl01"].effective_resumable)
+                self.assertTrue(by_id["tq-st2a01"].stale)
+                self.assertFalse(by_id["tq-st2a01"].effective_resumable)
+
+                self.assertEqual(by_id["tq-hist01"].source, "history")
+                self.assertFalse(by_id["tq-hist01"].locked)
+                self.assertFalse(by_id["tq-hist01"].stale)
+                self.assertFalse(by_id["tq-hist01"].effective_resumable)
+
+                single = get_job_status(store, "tq-hist01")
+                self.assertEqual(single.source, "history")
+                self.assertEqual(single.state.stage, JobStage.COMPLETED)
+
+            with self.assertRaises(JobControlError) as ctx:
+                get_job_status(store, "tq-doesnotexist")
+            self.assertEqual(ctx.exception.code, "job_not_found")
+
+    def test_status_history_cap_20_and_include_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            store = FileJobStateStore(work_root)
+            for idx in range(25):
+                job_id = f"tq-hist{idx:02d}"
+                path = store.write_history_state(
+                    _make_job_state(
+                        job_id,
+                        stage=JobStage.COMPLETED,
+                        output_dir=output_dir,
+                        updated_at_utc=f"2026-12-16T12:{idx:02d}:00+00:00",
+                        pid=None,
+                    )
+                )
+                ts = 1_700_000_000 + idx * 10
+                os.utime(path, (ts, ts))
+
+            capped = list_jobs_status(store)
+            self.assertEqual(len(capped.jobs), 20)
+            self.assertEqual(capped.history_total, 25)
+            self.assertTrue(capped.history_truncated)
+            self.assertEqual(capped.jobs[0].state.job_id, "tq-hist24")
+            self.assertEqual(capped.jobs[-1].state.job_id, "tq-hist05")
+
+            uncapped = list_jobs_status(store, include_all=True)
+            self.assertEqual(len(uncapped.jobs), 25)
+            self.assertEqual(uncapped.history_total, 25)
+            self.assertFalse(uncapped.history_truncated)
+
+    def test_status_fails_closed_on_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "real"
+            target.mkdir()
+            link_root = root / "work-link"
+            os.symlink(target, link_root)
+            with self.assertRaises(PathSecurityError):
+                list_jobs_status(FileJobStateStore(link_root))
+
+            work_root = root / "work"
+            work_root.mkdir()
+            os.symlink(target, work_root / "tq-symlink01")
+            with self.assertRaises(PathSecurityError):
+                list_jobs_status(FileJobStateStore(work_root))
+
+
+class JobControlPauseAndCancelTests(unittest.TestCase):
+    """S27 (pause ordering/idempotency/guards) and S28 part 2 (cancel flock/promoting guards)."""
+
+    def test_pause_writes_flag_and_state_before_stopping_containers_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            clock = FakeClock()
+            store = FileJobStateStore(work_root)
+            _, _, job_dir = _seed_resumable_job(store, "tq-pauseme", output_dir, stage=JobStage.DOWNLOADING)
+
+            observed_before_stop: list[tuple[bool, JobStage | None, int | None]] = []
+
+            def _check_ordering(job_id: str, _timeout_s: int) -> None:
+                flag_exists = store.is_pause_requested(job_id)
+                current = store.read_active_state(job_id)
+                observed_before_stop.append((flag_exists, current.stage if current else None, current.pid if current else -1))
+
+            ctrl = FakeContainerController(on_stop=_check_ordering)
+            res1 = pause_job("tq-pauseme", state_store=store, container_control=ctrl, clock=clock)
+
+            self.assertFalse(res1.already_paused)
+            self.assertEqual(res1.state.stage, JobStage.PAUSED)
+            self.assertTrue(res1.state.resumable)
+            self.assertIsNone(res1.state.pid)
+            self.assertIsNone(res1.state.speed_bps)
+            self.assertIsNone(res1.state.eta_seconds)
+            self.assertEqual(observed_before_stop, [(True, JobStage.PAUSED, None)])
+            self.assertEqual(ctrl.calls, [("tq-pauseme", 5)])
+            self.assertEqual(stat.S_IMODE(os.lstat(job_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(job_dir / ".pause-requested").st_mode), 0o600)
+
+            # Second pause is idempotent and does not call stop_job_containers again
+            res2 = pause_job("tq-pauseme", state_store=store, container_control=ctrl, clock=clock)
+            self.assertTrue(res2.already_paused)
+            self.assertEqual(res2.stopped_containers, ())
+            self.assertEqual(len(ctrl.calls), 1)
+
+    def test_pause_rejects_non_pausable_stages_and_missing_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            clock = FakeClock()
+            store = FileJobStateStore(work_root)
+            ctrl = FakeContainerController()
+
+            with self.assertRaises(JobControlError) as ctx_missing:
+                pause_job("tq-missing01", state_store=store, container_control=ctrl, clock=clock)
+            self.assertEqual(ctx_missing.exception.code, "job_not_found")
+
+            for stage in (JobStage.FETCHING_METADATA, JobStage.PREFLIGHT, JobStage.STAGE2A_REMUX, JobStage.PROMOTING):
+                jid = f"tq-np-{stage.value[:8]}"
+                store.write_active_state(_make_job_state(jid, stage=stage, output_dir=output_dir))
+                with self.assertRaises(JobControlError) as ctx:
+                    pause_job(jid, state_store=store, container_control=ctrl, clock=clock)
+                self.assertEqual(ctx.exception.code, "job_not_pausable")
+
+            store.write_history_state(_make_job_state("tq-donehist", stage=JobStage.COMPLETED, output_dir=output_dir, pid=None))
+            with self.assertRaises(JobControlError) as ctx_hist:
+                pause_job("tq-donehist", state_store=store, container_control=ctrl, clock=clock)
+            self.assertEqual(ctx_hist.exception.code, "job_not_pausable")
+            self.assertEqual(ctrl.calls, [])
+
+    def test_cancel_guards_reject_running_promoting_and_terminal_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            clock = FakeClock()
+            store = FileJobStateStore(work_root)
+            ctrl = FakeContainerController()
+
+            with self.assertRaises(JobControlError) as ctx_nf:
+                cancel_job("tq-missing01", state_store=store, container_control=ctrl, clock=clock)
+            self.assertEqual(ctx_nf.exception.code, "job_not_found")
+
+            store.write_history_state(_make_job_state("tq-comp01", stage=JobStage.COMPLETED, output_dir=output_dir, pid=None))
+            with self.assertRaises(JobControlError) as ctx_comp:
+                cancel_job("tq-comp01", state_store=store, container_control=ctrl, clock=clock)
+            self.assertEqual(ctx_comp.exception.code, "job_already_completed")
+
+            store.write_history_state(_make_job_state("tq-fail01", stage=JobStage.FAILED, output_dir=output_dir, pid=None))
+            with self.assertRaises(JobControlError) as ctx_fail:
+                cancel_job("tq-fail01", state_store=store, container_control=ctrl, clock=clock)
+            self.assertEqual(ctx_fail.exception.code, "job_already_failed")
+
+            # Live locked job -> job_running (never touches state/history/job_dir)
+            _, _, live_dir = _seed_resumable_job(store, "tq-run01", output_dir, stage=JobStage.DOWNLOADING)
+            with store.acquire_job_lock("tq-run01"):
+                with self.assertRaises(JobControlError) as ctx_run:
+                    cancel_job("tq-run01", state_store=store, container_control=ctrl, clock=clock)
+                self.assertEqual(ctx_run.exception.code, "job_running")
+            self.assertTrue(live_dir.is_dir())
+            self.assertIsNone(store.read_history_state("tq-run01"))
+
+            # Stale promoting job -> job_promoting_ambiguous (never marks cancelled or deletes job_dir)
+            store.write_active_state(_make_job_state("tq-prom01", stage=JobStage.PROMOTING, output_dir=output_dir))
+            with self.assertRaises(JobControlError) as ctx_prom:
+                cancel_job("tq-prom01", state_store=store, container_control=ctrl, clock=clock)
+            self.assertEqual(ctx_prom.exception.code, "job_promoting_ambiguous")
+            self.assertTrue((work_root / "tq-prom01").is_dir())
+            self.assertIsNone(store.read_history_state("tq-prom01"))
+            self.assertEqual(ctrl.calls, [])
+
+    def test_cancel_paused_and_stale_jobs_writes_history_removes_job_dir_and_spares_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            output_dir.mkdir()
+            sentinel = output_dir / "existing.mkv"
+            sentinel.write_bytes(b"keep-me")
+            clock = FakeClock()
+            store = FileJobStateStore(work_root)
+            ctrl = FakeContainerController()
+
+            for jid, stage in (("tq-canpause", JobStage.PAUSED), ("tq-canstale", JobStage.DOWNLOADING)):
+                _seed_resumable_job(store, jid, output_dir, stage=stage)
+                res = cancel_job(jid, state_store=store, container_control=ctrl, clock=clock)
+                self.assertTrue(res.removed_job_dir)
+                self.assertEqual(res.state.stage, JobStage.FAILED)
+                self.assertFalse(res.state.resumable)
+                self.assertIsNone(res.state.pid)
+                assert res.state.error is not None
+                self.assertEqual(res.state.error["code"], "job_cancelled")
+                self.assertFalse((work_root / jid).exists())
+                hist = store.read_history_state(jid)
+                assert hist is not None
+                self.assertEqual(hist.stage, JobStage.FAILED)
+                assert hist.error is not None
+                self.assertEqual(hist.error["code"], "job_cancelled")
+
+            self.assertEqual(sentinel.read_bytes(), b"keep-me")
+
+
+class JobControlResumeTests(unittest.TestCase):
+    """S29: Resume happy path and all zero-trust tamper/security rejections."""
+
+    def test_resume_happy_path_verifies_resumes_and_promotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            clock = FakeClock()
+            store = FileJobStateStore(work_root)
+            reporter = RecordingProgressReporter()
+            ctrl = FakeContainerController()
+            net = FakeNetworkPlane([])
+
+            _seed_resumable_job(store, "tq-resume01", output_dir, stage=JobStage.PAUSED)
+            store.request_pause("tq-resume01")
+
+            seen_resume: list[bool] = []
+            locked_during_dl: list[bool] = []
+            pause_flag_during_dl: list[bool] = []
+
+            def _on_dl(*, job_id: str, dl_dir: Path, resume: bool, on_progress: Any, **_: Any) -> None:
+                seen_resume.append(resume)
+                locked_during_dl.append(store.is_job_locked(job_id))
+                pause_flag_during_dl.append(store.is_pause_requested(job_id))
+                (dl_dir / "movie.mkv").write_bytes(SAMPLE_MKV_RAW)
+                on_progress(DownloadProgressSample(downloaded_bytes=len(SAMPLE_MKV_RAW), total_bytes=len(SAMPLE_MKV_RAW), percent=100.0))
+
+            dl = FakeObservableDownloader(on_fetch_metadata=lambda *_: None, on_download_observed=_on_dl)
+            result = resume_job(
+                "tq-resume01",
+                state_store=store,
+                container_control=ctrl,
+                network_plane=net,
+                downloader=dl,
+                sandbox=FakeSandbox(),
+                clock=clock,
+                progress_reporter=reporter,
+                timeout_seconds=1800,
+                keep_quarantine_on_fail=True,
+            )
+
+            self.assertEqual(result.job_id, "tq-resume01")
+            self.assertEqual(seen_resume, [True])
+            self.assertEqual(locked_during_dl, [True])
+            self.assertEqual(pause_flag_during_dl, [False])
+            self.assertEqual(ctrl.calls, [("tq-resume01", 5)])
+            self.assertEqual(net.stop_count, 1)
+            self.assertFalse((work_root / "tq-resume01").exists())
+            self.assertFalse(store.is_job_locked("tq-resume01"))
+            self.assertTrue((output_dir / "movie.mkv").is_file())
+            self.assertEqual((output_dir / "movie.mkv").read_bytes(), SAMPLE_MKV_CLEAN)
+            hist = store.read_history_state("tq-resume01")
+            assert hist is not None
+            self.assertEqual(hist.stage, JobStage.COMPLETED)
+            self.assertFalse(hist.resumable)
+            self.assertEqual(hist.policy_snapshot.timeout_seconds, 1800)
+            self.assertTrue(hist.policy_snapshot.keep_quarantine_on_fail)
+            self.assertTrue(reporter.closed)
+
+    def test_resume_rejects_locked_running_job(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            store = FileJobStateStore(work_root)
+            _seed_resumable_job(store, "tq-locked01", output_dir, stage=JobStage.DOWNLOADING)
+            net_events: list[str] = []
+            with store.acquire_job_lock("tq-locked01"):
+                with self.assertRaises(JobControlError) as ctx:
+                    resume_job(
+                        "tq-locked01",
+                        state_store=store,
+                        container_control=FakeContainerController(),
+                        network_plane=FakeNetworkPlane(net_events),
+                        downloader=FakeObservableDownloader(on_fetch_metadata=lambda *_: None, on_download_observed=lambda **_: None),
+                        sandbox=FakeSandbox(),
+                        clock=FakeClock(),
+                    )
+            self.assertEqual(ctx.exception.code, "job_already_running")
+            self.assertEqual(net_events, [])
+
+    def test_resume_rejects_non_resumable_stages_and_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            store = FileJobStateStore(work_root)
+
+            store.write_active_state(_make_job_state("tq-st2a02", stage=JobStage.STAGE2A_REMUX, output_dir=output_dir, resumable=False))
+            with self.assertRaises(JobControlError) as ctx1:
+                verify_resume_preconditions("tq-st2a02", state_store=store)
+            self.assertEqual(ctx1.exception.code, "job_not_resumable")
+
+            store.write_active_state(
+                _make_job_state("tq-vlocal01", mode="verify-local", stage=JobStage.PAUSED, output_dir=output_dir, btih=None, resumable=True)
+            )
+            with self.assertRaises(JobControlError) as ctx2:
+                verify_resume_preconditions("tq-vlocal01", state_store=store)
+            self.assertEqual(ctx2.exception.code, "job_not_resumable")
+
+            store.write_history_state(_make_job_state("tq-term01", stage=JobStage.COMPLETED, output_dir=output_dir, pid=None))
+            with self.assertRaises(JobControlError) as ctx3:
+                verify_resume_preconditions("tq-term01", state_store=store)
+            self.assertEqual(ctx3.exception.code, "job_not_resumable")
+
+    def test_resume_rejects_btih_tamper_symlinks_fifo_budget_overrun_and_preplanted_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            store = FileJobStateStore(work_root)
+            net_events: list[str] = []
+            dl = FakeObservableDownloader(on_fetch_metadata=lambda *_: None, on_download_observed=lambda **_: None)
+
+            def _run_resume(jid: str) -> None:
+                resume_job(
+                    jid,
+                    state_store=store,
+                    container_control=FakeContainerController(),
+                    network_plane=FakeNetworkPlane(net_events),
+                    downloader=dl,
+                    sandbox=FakeSandbox(),
+                    clock=FakeClock(),
+                )
+
+            # 1. BTIH tamper in meta-clean/job.torrent
+            _, _, tamper_dir = _seed_resumable_job(store, "tq-tamper01", output_dir)
+            other_torrent, _ = _make_single_mkv_torrent(name=b"different.mkv")
+            (tamper_dir / "meta-clean" / "job.torrent").write_bytes(other_torrent)
+            with self.assertRaises(PreflightPolicyError) as ctx_btih:
+                _run_resume("tq-tamper01")
+            self.assertEqual(ctx_btih.exception.code, "preflight_infohash_mismatch")
+            self.assertFalse(store.is_job_locked("tq-tamper01"))
+
+            # 2. Symlink planted inside dl/
+            _, _, sym_dir = _seed_resumable_job(store, "tq-symdl01", output_dir)
+            os.symlink("/etc/hosts", sym_dir / "dl" / "evil.mkv")
+            with self.assertRaises(PathSecurityError) as ctx_sym:
+                _run_resume("tq-symdl01")
+            self.assertEqual(ctx_sym.exception.code, "path_symlink_forbidden")
+
+            # 3. FIFO planted inside dl/
+            _, _, fifo_dir = _seed_resumable_job(store, "tq-fifodl01", output_dir)
+            os.mkfifo(fifo_dir / "dl" / "pipe.mkv")
+            with self.assertRaises(PathSecurityError) as ctx_fifo:
+                _run_resume("tq-fifodl01")
+            self.assertEqual(ctx_fifo.exception.code, "path_not_regular_file")
+
+            # 4. dl/ disk budget overrun
+            tight_policy = PolicyConfig(max_total_bytes=100, max_file_bytes=100, disk_watchdog_slack_bytes=20)
+            _, _, budget_dir = _seed_resumable_job(store, "tq-budget01", output_dir, policy=tight_policy)
+            (budget_dir / "dl" / "bloat.bin").write_bytes(b"X" * 121)
+            with self.assertRaises(PromotionError) as ctx_budget:
+                _run_resume("tq-budget01")
+            self.assertEqual(ctx_budget.exception.code, "resume_dl_budget_exceeded")
+
+            # 5. Pre-planted stage2a/staging directory
+            _, _, stage_dir = _seed_resumable_job(store, "tq-stage01", output_dir)
+            (stage_dir / "stage2a" / "staging").mkdir(parents=True)
+            with self.assertRaises(PathSecurityError) as ctx_stage:
+                _run_resume("tq-stage01")
+            self.assertEqual(ctx_stage.exception.code, "resume_unexpected_staging")
+
+            # 6. Symlink output_dir
+            real_out = root / "real-out"
+            real_out.mkdir()
+            link_out = root / "link-out"
+            os.symlink(real_out, link_out)
+            _seed_resumable_job(store, "tq-symout01", link_out)
+            with self.assertRaises(PathSecurityError) as ctx_out:
+                _run_resume("tq-symout01")
+            self.assertEqual(ctx_out.exception.code, "path_symlink_forbidden")
+
+            # Zero containers were ever started across all rejected resume attempts
+            self.assertEqual(net_events, [])
+            self.assertEqual(dl.observed_calls, 0)
 
 
 if __name__ == "__main__":
