@@ -19,6 +19,12 @@ from torrent_quarantine.domain.errors import (
     SubtitleVerificationError,
     TorrentQuarantineError,
 )
+from torrent_quarantine.domain.magnet import (
+    ALLOWED_TRACKER_SCHEMES,
+    build_canonical_magnet,
+    parse_magnet,
+    validate_tracker_url,
+)
 from torrent_quarantine.domain.models import (
     SCHEMA_VERSION,
     FileReportEntry,
@@ -34,12 +40,40 @@ from torrent_quarantine.domain.models import (
     StreamInfo,
     TorrentFileEntry,
 )
+from torrent_quarantine.domain.paths import (
+    MAX_PATH_DEPTH,
+    MAX_PROMOTED_FILENAME_LENGTH,
+    MAX_SEGMENT_LENGTH,
+    MAX_TOTAL_PATH_LENGTH,
+    contains_bidi_control,
+    contains_control_chars,
+    disambiguate_flat_filenames,
+    extract_extension,
+    normalize_path_key,
+    sanitize_flat_filename,
+    validate_file_path_segments,
+    validate_path_segment,
+    validate_relative_path_segments,
+    validate_torrent_name,
+)
+from torrent_quarantine.domain.torrent_policy import (
+    ALLOWED_EXTENSIONS,
+    SUSPICIOUS_EXTENSIONS,
+    collect_torrent_trackers,
+    evaluate_preflight,
+)
 
 __all__ = [
+    "ALLOWED_EXTENSIONS",
+    "ALLOWED_TRACKER_SCHEMES",
     "BencodeError",
     "BencodeValue",
     "ContainerRuntimeError",
     "FileReportEntry",
+    "MAX_PATH_DEPTH",
+    "MAX_PROMOTED_FILENAME_LENGTH",
+    "MAX_SEGMENT_LENGTH",
+    "MAX_TOTAL_PATH_LENGTH",
     "MagnetError",
     "MediaVerificationError",
     "MkvCdrPlan",
@@ -55,6 +89,7 @@ __all__ = [
     "PromotionError",
     "QuarantineReport",
     "SCHEMA_VERSION",
+    "SUSPICIOUS_EXTENSIONS",
     "SandboxError",
     "StreamInfo",
     "SubtitleVerificationError",
@@ -62,6 +97,21 @@ __all__ = [
     "TorrentQuarantineError",
     "bdecode",
     "bencode",
+    "build_canonical_magnet",
     "build_minimal_torrent",
+    "collect_torrent_trackers",
+    "contains_bidi_control",
+    "contains_control_chars",
+    "disambiguate_flat_filenames",
+    "evaluate_preflight",
+    "extract_extension",
+    "normalize_path_key",
+    "parse_magnet",
     "parse_torrent_bytes",
+    "sanitize_flat_filename",
+    "validate_file_path_segments",
+    "validate_path_segment",
+    "validate_relative_path_segments",
+    "validate_torrent_name",
+    "validate_tracker_url",
 ]
