@@ -84,3 +84,21 @@ class PromotionError(TorrentQuarantineError):
     """Raised on staging validation, hash integrity, or atomic promotion failures."""
 
     default_code = "promotion_error"
+
+
+class JobStateError(TorrentQuarantineError):
+    """Raised when job state or history metadata is missing, corrupt, or invalid."""
+
+    default_code = "job_state_error"
+
+
+class JobControlError(TorrentQuarantineError):
+    """Raised when a job lifecycle control operation (status/pause/resume/cancel) fails."""
+
+    default_code = "job_control_error"
+
+
+class JobPausedError(TorrentQuarantineError):
+    """Raised when an active Stage 1b download pauses cleanly for later resume."""
+
+    default_code = "job_paused"
