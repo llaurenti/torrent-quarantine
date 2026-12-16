@@ -1,5 +1,15 @@
 """Concrete I/O and container runtime adapters (imports: stdlib, domain, ports)."""
 
+from torrent_quarantine.adapters.runtime_aria2 import (
+    DOWNLOADER_TMPFS_RUN,
+    DOWNLOADER_TMPFS_TMP,
+    PodmanAria2Adapter,
+    build_aria2_download_argv,
+    build_aria2_metadata_argv,
+    build_downloader_rm_argv,
+    build_image_argv,
+    measure_directory_bytes,
+)
 from torrent_quarantine.adapters.runtime_netguard import (
     NETGUARD_CPUS,
     NETGUARD_DNS_SERVERS,
@@ -17,6 +27,17 @@ from torrent_quarantine.adapters.runtime_netguard import (
     build_probe_run_argv,
     verify_netguard_rules_output,
 )
+from torrent_quarantine.adapters.sandbox_agent_cli import (
+    AGENT_SANDBOX_DEFAULT_NAME,
+    AGENT_SANDBOX_ENV_VAR,
+    VERIFIER_ENTRYPOINT_PATH,
+    VERIFIER_PYTHON_BIN,
+    AgentSandboxCliAdapter,
+    build_sandbox_down_argv,
+    build_sandbox_exec_argv,
+    build_sandbox_up_argv,
+    discover_sandbox_binary,
+)
 from torrent_quarantine.adapters.system_std import (
     SubprocessProcess,
     SubprocessRunner,
@@ -25,6 +46,10 @@ from torrent_quarantine.adapters.system_std import (
 )
 
 __all__ = [
+    "AGENT_SANDBOX_DEFAULT_NAME",
+    "AGENT_SANDBOX_ENV_VAR",
+    "DOWNLOADER_TMPFS_RUN",
+    "DOWNLOADER_TMPFS_TMP",
     "NETGUARD_CPUS",
     "NETGUARD_DNS_SERVERS",
     "NETGUARD_MEMORY",
@@ -32,6 +57,7 @@ __all__ = [
     "NETGUARD_PIDS_LIMIT",
     "NETGUARD_TMPFS_RUN",
     "NETGUARD_TMPFS_TMP",
+    "PodmanAria2Adapter",
     "PodmanNetguardAdapter",
     "REQUIRED_EGRESS_CIDRS",
     "REQUIRED_READY_CIDRS",
@@ -39,9 +65,21 @@ __all__ = [
     "SubprocessRunner",
     "SystemClock",
     "UuidIdGenerator",
+    "VERIFIER_ENTRYPOINT_PATH",
+    "VERIFIER_PYTHON_BIN",
+    "AgentSandboxCliAdapter",
+    "build_aria2_download_argv",
+    "build_aria2_metadata_argv",
+    "build_downloader_rm_argv",
+    "build_image_argv",
     "build_netguard_exec_nft_argv",
     "build_netguard_rm_argv",
     "build_netguard_run_argv",
     "build_probe_run_argv",
+    "build_sandbox_down_argv",
+    "build_sandbox_exec_argv",
+    "build_sandbox_up_argv",
+    "discover_sandbox_binary",
+    "measure_directory_bytes",
     "verify_netguard_rules_output",
 ]

@@ -1,28 +1,47 @@
-"""Deterministic unit tests for Slice 6a1 adapters and S16 net-guard invariants."""
+"""Deterministic unit tests for Slice 6a adapters (S16 net-guard, S17 aria2, S18 agent-sandbox)."""
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC
 from pathlib import Path
 
 from torrent_quarantine.adapters import (
+    AGENT_SANDBOX_ENV_VAR,
+    DOWNLOADER_TMPFS_RUN,
+    DOWNLOADER_TMPFS_TMP,
     NETGUARD_NETWORK_ARG,
     REQUIRED_EGRESS_CIDRS,
     REQUIRED_READY_CIDRS,
+    VERIFIER_ENTRYPOINT_PATH,
+    VERIFIER_PYTHON_BIN,
+    AgentSandboxCliAdapter,
+    PodmanAria2Adapter,
     PodmanNetguardAdapter,
     SubprocessRunner,
     SystemClock,
     UuidIdGenerator,
+    discover_sandbox_binary,
+    measure_directory_bytes,
     verify_netguard_rules_output,
 )
-from torrent_quarantine.domain.errors import ContainerRuntimeError
-from torrent_quarantine.domain.models import NetguardHandle, PolicyConfig, ProcessResult
-from torrent_quarantine.ports.runtime import NetworkPlanePort
+from torrent_quarantine.domain.errors import ContainerRuntimeError, SandboxError
+from torrent_quarantine.domain.models import (
+    DEFAULT_DOWNLOADER_IMAGE,
+    DEFAULT_NETGUARD_IMAGE,
+    DEFAULT_VERIFIER_IMAGE,
+    NetguardHandle,
+    PolicyConfig,
+    ProcessResult,
+)
+from torrent_quarantine.ports.runtime import DownloaderRuntimePort, NetworkPlanePort, SandboxVerifierPort
 from torrent_quarantine.ports.system import ClockPort, IdGeneratorPort, ProcessRunnerPort, RunningProcess
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -68,10 +87,74 @@ class FakeClock:
         self._now += seconds
 
 
+class FakeRunningProcess:
+    def __init__(
+        self,
+        argv: tuple[str, ...],
+        *,
+        polls_before_exit: int = 0,
+        returncode: int = 0,
+        stdout: str = "",
+        stderr: str = "",
+        on_poll: Callable[[int], None] | None = None,
+    ) -> None:
+        self._argv = argv
+        self._polls_before_exit = polls_before_exit
+        self._returncode = returncode
+        self._stdout = stdout
+        self._stderr = stderr
+        self._on_poll = on_poll
+        self._poll_count = 0
+        self._exited = False
+        self.killed = False
+        self.terminated = False
+
+    @property
+    def pid(self) -> int:
+        return 4242
+
+    def poll(self) -> int | None:
+        if self._exited:
+            return self._returncode
+        self._poll_count += 1
+        if self._on_poll is not None:
+            self._on_poll(self._poll_count)
+        if self._poll_count > self._polls_before_exit:
+            self._exited = True
+            return self._returncode
+        return None
+
+    def wait(self, timeout_s: float | None = None) -> ProcessResult:
+        del timeout_s
+        self._exited = True
+        return ProcessResult(
+            argv=self._argv,
+            returncode=self._returncode,
+            stdout=self._stdout,
+            stderr=self._stderr,
+        )
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self._exited = True
+
+    def kill(self) -> None:
+        self.killed = True
+        self._exited = True
+
+
 class FakeRunner:
-    def __init__(self, responses: Sequence[ProcessResult | Exception]) -> None:
+    def __init__(
+        self,
+        responses: Sequence[ProcessResult | Exception] = (),
+        *,
+        spawn_factory: Callable[[tuple[str, ...]], FakeRunningProcess] | None = None,
+    ) -> None:
         self._responses = list(responses)
+        self._spawn_factory = spawn_factory
         self.calls: list[tuple[tuple[str, ...], float | None]] = []
+        self.spawn_calls: list[tuple[str, ...]] = []
+        self.spawned_procs: list[FakeRunningProcess] = []
 
     def run(
         self,
@@ -98,7 +181,14 @@ class FakeRunner:
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
     ) -> RunningProcess:
-        raise AssertionError("spawn should not be called by PodmanNetguardAdapter")
+        del cwd, env
+        cmd = tuple(argv)
+        self.spawn_calls.append(cmd)
+        if self._spawn_factory is None:
+            raise AssertionError("spawn should not be called without spawn_factory")
+        proc = self._spawn_factory(cmd)
+        self.spawned_procs.append(proc)
+        return proc
 
 
 class TestSystemStdAdapters(unittest.TestCase):
@@ -355,6 +445,497 @@ class TestNetguardImageStaticLintS16(unittest.TestCase):
         self.assertIn("egress.nft", containerfile)
         self.assertIn("entrypoint.sh", containerfile)
         self.assertIn("ENTRYPOINT", containerfile)
+
+
+class TestPodmanAria2AdapterS17(unittest.TestCase):
+    def test_build_images_golden_argvs_and_missing_containerfile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images_dir = root / "images"
+            images_dir.mkdir()
+            for filename in ("netguard.Containerfile", "downloader.Containerfile", "verifier.Containerfile"):
+                (images_dir / filename).write_text("FROM alpine:3.21\n", encoding="utf-8")
+
+            runner = FakeRunner([ProcessResult(argv=(), returncode=0, stdout="", stderr="")] * 3)
+            adapter = PodmanAria2Adapter(runner, clock=FakeClock(), uid=1000, gid=1000)
+            self.assertIsInstance(adapter, DownloaderRuntimePort)
+
+            built = adapter.build_images(root)
+            self.assertEqual(
+                built,
+                [DEFAULT_NETGUARD_IMAGE, DEFAULT_DOWNLOADER_IMAGE, DEFAULT_VERIFIER_IMAGE],
+            )
+            self.assertEqual(len(runner.calls), 3)
+            self.assertEqual(
+                runner.calls[0][0],
+                ("podman", "build", "-f", str(images_dir / "netguard.Containerfile"), "-t", DEFAULT_NETGUARD_IMAGE, str(root)),
+            )
+            self.assertEqual(
+                runner.calls[1][0],
+                ("podman", "build", "-f", str(images_dir / "downloader.Containerfile"), "-t", DEFAULT_DOWNLOADER_IMAGE, str(root)),
+            )
+            self.assertEqual(
+                runner.calls[2][0],
+                ("podman", "build", "-f", str(images_dir / "verifier.Containerfile"), "-t", DEFAULT_VERIFIER_IMAGE, str(root)),
+            )
+
+            (images_dir / "verifier.Containerfile").unlink()
+            runner_missing = FakeRunner([ProcessResult(argv=(), returncode=0, stdout="", stderr="")] * 3)
+            adapter_missing = PodmanAria2Adapter(runner_missing, clock=FakeClock())
+            with self.assertRaises(ContainerRuntimeError) as ctx:
+                adapter_missing.build_images(root)
+            self.assertEqual(ctx.exception.code, "image_containerfile_missing")
+
+    def test_build_images_fails_closed_on_nonzero_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images_dir = root / "images"
+            images_dir.mkdir()
+            for filename in ("netguard.Containerfile", "downloader.Containerfile", "verifier.Containerfile"):
+                (images_dir / filename).write_text("FROM alpine:3.21\n", encoding="utf-8")
+
+            runner = FakeRunner(
+                [
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                    ProcessResult(argv=(), returncode=1, stdout="", stderr="apk failed"),
+                ]
+            )
+            adapter = PodmanAria2Adapter(runner, clock=FakeClock())
+            with self.assertRaises(ContainerRuntimeError) as ctx:
+                adapter.build_images(root)
+            self.assertEqual(ctx.exception.code, "image_build_failed")
+
+    def test_fetch_metadata_stage1a_golden_argv_and_unconditional_rm(self) -> None:
+        runner = FakeRunner(
+            [
+                ProcessResult(argv=(), returncode=0, stdout="meta ok\n", stderr=""),
+                ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+            ]
+        )
+        adapter = PodmanAria2Adapter(runner, clock=FakeClock(), uid=1000, gid=1000)
+        handle = NetguardHandle(container_name="tq-netguard-tq-0123456789ab", job_id="tq-0123456789ab")
+        policy = PolicyConfig()
+        magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_dir = Path(tmp) / "meta"
+            meta_dir.mkdir()
+            adapter.fetch_metadata("tq-0123456789ab", magnet, meta_dir, handle, policy)
+
+            expected_run = (
+                "podman",
+                "run",
+                "--name",
+                "tq-dl-meta-tq-0123456789ab",
+                "--network",
+                "container:tq-netguard-tq-0123456789ab",
+                "--userns=keep-id",
+                "--user",
+                "1000:1000",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "--read-only",
+                "--tmpfs",
+                DOWNLOADER_TMPFS_TMP,
+                "--tmpfs",
+                DOWNLOADER_TMPFS_RUN,
+                "--memory=1g",
+                "--cpus=2",
+                "--pids-limit=256",
+                "--init",
+                "-v",
+                f"{meta_dir}:/quarantine:rw",
+                DEFAULT_DOWNLOADER_IMAGE,
+                "--bt-metadata-only=true",
+                "--bt-save-metadata=true",
+                "--seed-time=0",
+                "--enable-rpc=false",
+                "-d",
+                "/quarantine",
+                magnet,
+            )
+            self.assertEqual(len(runner.calls), 2)
+            self.assertEqual(runner.calls[0][0], expected_run)
+            self.assertEqual(runner.calls[0][1], float(policy.metadata_timeout_seconds))
+            self.assertEqual(runner.calls[1][0], ("podman", "rm", "-f", "-t", "1", "tq-dl-meta-tq-0123456789ab"))
+
+    def test_fetch_metadata_cleans_up_in_finally_on_timeout_or_error(self) -> None:
+        runner = FakeRunner(
+            [
+                subprocess.TimeoutExpired(cmd=["podman", "run"], timeout=120.0),
+                ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+            ]
+        )
+        adapter = PodmanAria2Adapter(runner, clock=FakeClock(), uid=1000, gid=1000)
+        handle = NetguardHandle(container_name="tq-netguard-tq-0123456789ab", job_id="tq-0123456789ab")
+        magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_dir = Path(tmp) / "meta"
+            meta_dir.mkdir()
+            with self.assertRaises(ContainerRuntimeError) as ctx:
+                adapter.fetch_metadata("tq-0123456789ab", magnet, meta_dir, handle, PolicyConfig())
+            self.assertEqual(ctx.exception.code, "downloader_metadata_failed")
+            self.assertEqual(len(runner.calls), 2)
+            self.assertEqual(runner.calls[1][0], ("podman", "rm", "-f", "-t", "1", "tq-dl-meta-tq-0123456789ab"))
+
+    def test_download_selected_stage1b_golden_argv_and_cleanup(self) -> None:
+        clock = FakeClock()
+        runner = FakeRunner(
+            [ProcessResult(argv=(), returncode=0, stdout="", stderr="")],
+            spawn_factory=lambda cmd: FakeRunningProcess(cmd, polls_before_exit=2, returncode=0),
+        )
+        adapter = PodmanAria2Adapter(runner, clock=clock, poll_interval_s=0.5, uid=1000, gid=1000)
+        handle = NetguardHandle(container_name="tq-netguard-tq-0123456789ab", job_id="tq-0123456789ab")
+        policy = PolicyConfig(max_total_bytes=1024, disk_watchdog_slack_bytes=512, bt_stop_timeout_seconds=90)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            minimal_torrent = Path(tmp) / "job.torrent"
+            minimal_torrent.write_bytes(b"d4:infod4:name4:testee")
+            dl_dir = Path(tmp) / "dl"
+            dl_dir.mkdir()
+            (dl_dir / "video.mkv").write_bytes(b"x" * 1000)
+
+            adapter.download_selected("tq-0123456789ab", minimal_torrent, (1, 3), dl_dir, handle, policy)
+
+            expected_spawn = (
+                "podman",
+                "run",
+                "--name",
+                "tq-dl-fetch-tq-0123456789ab",
+                "--network",
+                "container:tq-netguard-tq-0123456789ab",
+                "--userns=keep-id",
+                "--user",
+                "1000:1000",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "--read-only",
+                "--tmpfs",
+                DOWNLOADER_TMPFS_TMP,
+                "--tmpfs",
+                DOWNLOADER_TMPFS_RUN,
+                "--memory=1g",
+                "--cpus=2",
+                "--pids-limit=256",
+                "--init",
+                "-v",
+                f"{minimal_torrent}:/meta/job.torrent:ro",
+                "-v",
+                f"{dl_dir}:/quarantine:rw",
+                DEFAULT_DOWNLOADER_IMAGE,
+                "--select-file=1,3",
+                "--seed-time=0",
+                "--bt-stop-timeout=90",
+                "--file-allocation=none",
+                "--allow-overwrite=false",
+                "--bt-save-metadata=false",
+                "--enable-rpc=false",
+                "-d",
+                "/quarantine",
+                "/meta/job.torrent",
+            )
+            self.assertEqual(len(runner.spawn_calls), 1)
+            self.assertEqual(runner.spawn_calls[0], expected_spawn)
+            self.assertEqual(clock.sleeps, [0.5, 0.5])
+            self.assertEqual(len(runner.calls), 1)
+            self.assertEqual(runner.calls[0][0], ("podman", "rm", "-f", "-t", "1", "tq-dl-fetch-tq-0123456789ab"))
+
+    def test_download_selected_disk_watchdog_kills_container_on_breach(self) -> None:
+        clock = FakeClock()
+        with tempfile.TemporaryDirectory() as tmp:
+            minimal_torrent = Path(tmp) / "job.torrent"
+            minimal_torrent.write_bytes(b"d4:infod4:name4:testee")
+            dl_dir = Path(tmp) / "dl"
+            dl_dir.mkdir()
+
+            def _grow_file(poll_num: int) -> None:
+                if poll_num == 1:
+                    (dl_dir / "payload.mkv").write_bytes(b"a" * 2048)
+
+            runner = FakeRunner(
+                [ProcessResult(argv=(), returncode=0, stdout="", stderr="")],
+                spawn_factory=lambda cmd: FakeRunningProcess(cmd, polls_before_exit=10, on_poll=_grow_file),
+            )
+            adapter = PodmanAria2Adapter(runner, clock=clock, poll_interval_s=0.5, uid=1000, gid=1000)
+            handle = NetguardHandle(container_name="tq-netguard-tq-0123456789ab", job_id="tq-0123456789ab")
+            policy = PolicyConfig(max_total_bytes=1024, disk_watchdog_slack_bytes=512)
+
+            with self.assertRaises(ContainerRuntimeError) as ctx:
+                adapter.download_selected("tq-0123456789ab", minimal_torrent, (1,), dl_dir, handle, policy)
+            self.assertEqual(ctx.exception.code, "download_disk_budget_exceeded")
+            self.assertEqual(ctx.exception.details["used_bytes"], 2048)
+            self.assertEqual(ctx.exception.details["limit_bytes"], 1536)
+            self.assertEqual(len(runner.calls), 1)
+            self.assertEqual(runner.calls[0][0], ("podman", "rm", "-f", "-t", "1", "tq-dl-fetch-tq-0123456789ab"))
+            self.assertTrue(runner.spawned_procs[0].killed)
+            self.assertEqual(clock.sleeps, [0.5])
+
+    def test_download_selected_timeout_and_nonzero_exit_clean_up_in_finally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            minimal_torrent = Path(tmp) / "job.torrent"
+            minimal_torrent.write_bytes(b"d4:infod4:name4:testee")
+            dl_dir = Path(tmp) / "dl"
+            dl_dir.mkdir()
+            handle = NetguardHandle(container_name="tq-netguard-tq-0123456789ab", job_id="tq-0123456789ab")
+
+            clock = FakeClock()
+            runner_timeout = FakeRunner(
+                [ProcessResult(argv=(), returncode=0, stdout="", stderr="")],
+                spawn_factory=lambda cmd: FakeRunningProcess(cmd, polls_before_exit=100),
+            )
+            adapter_timeout = PodmanAria2Adapter(runner_timeout, clock=clock, poll_interval_s=0.5)
+            with self.assertRaises(ContainerRuntimeError) as ctx:
+                adapter_timeout.download_selected(
+                    "tq-0123456789ab", minimal_torrent, (1,), dl_dir, handle, PolicyConfig(timeout_seconds=1)
+                )
+            self.assertEqual(ctx.exception.code, "downloader_timeout")
+            self.assertEqual(runner_timeout.calls[0][0], ("podman", "rm", "-f", "-t", "1", "tq-dl-fetch-tq-0123456789ab"))
+            self.assertTrue(runner_timeout.spawned_procs[0].killed)
+
+            runner_fail = FakeRunner(
+                [ProcessResult(argv=(), returncode=0, stdout="", stderr="")],
+                spawn_factory=lambda cmd: FakeRunningProcess(cmd, polls_before_exit=0, returncode=7, stderr="stall"),
+            )
+            adapter_fail = PodmanAria2Adapter(runner_fail, clock=FakeClock())
+            with self.assertRaises(ContainerRuntimeError) as ctx_fail:
+                adapter_fail.download_selected("tq-0123456789ab", minimal_torrent, (1,), dl_dir, handle, PolicyConfig())
+            self.assertEqual(ctx_fail.exception.code, "downloader_fetch_failed")
+            self.assertEqual(runner_fail.calls[0][0], ("podman", "rm", "-f", "-t", "1", "tq-dl-fetch-tq-0123456789ab"))
+
+            with self.assertRaises(ContainerRuntimeError) as ctx_sel:
+                adapter_fail.download_selected("tq-0123456789ab", minimal_torrent, (), dl_dir, handle, PolicyConfig())
+            self.assertEqual(ctx_sel.exception.code, "downloader_invalid_selection")
+
+    def test_measure_directory_bytes_ignores_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            outside = root / "outside.bin"
+            outside.write_bytes(b"z" * 4096)
+            (dl_dir / "real.mkv").write_bytes(b"x" * 123)
+            os.symlink(outside, dl_dir / "link.mkv")
+            self.assertEqual(measure_directory_bytes(dl_dir), 123)
+
+
+class TestDownloaderImageStaticLintS17(unittest.TestCase):
+    def test_downloader_containerfile_contract(self) -> None:
+        containerfile_path = REPO_ROOT / "images" / "downloader.Containerfile"
+        self.assertTrue(containerfile_path.is_file(), "images/downloader.Containerfile must exist")
+        text = containerfile_path.read_text(encoding="utf-8")
+        self.assertIn("FROM alpine:3.21", text)
+        self.assertIn("aria2", text)
+        self.assertIn("ca-certificates", text)
+        self.assertIn("USER 10001:10001", text)
+        self.assertIn('ENTRYPOINT ["/usr/bin/aria2c"]', text)
+
+
+class TestAgentSandboxCliAdapterS18(unittest.TestCase):
+    def _make_executable(self, path: Path) -> Path:
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(path, 0o755)
+        return path
+
+    def test_binary_discovery_order_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli_bin = self._make_executable(root / "cli-sandbox")
+            env_bin = self._make_executable(root / "env-sandbox")
+            path_dir = root / "bin"
+            path_dir.mkdir()
+            path_bin = self._make_executable(path_dir / "agent-sandbox")
+
+            env_all = {AGENT_SANDBOX_ENV_VAR: str(env_bin), "PATH": str(path_dir)}
+            self.assertEqual(discover_sandbox_binary(cli_bin, env=env_all), str(cli_bin))
+            self.assertEqual(discover_sandbox_binary(None, env=env_all), str(env_bin))
+            self.assertEqual(discover_sandbox_binary(None, env={"PATH": str(path_dir)}), str(path_bin))
+
+            # Explicit --sandbox-bin missing must fail closed without falling back to env/PATH.
+            with self.assertRaises(SandboxError) as ctx_missing_cli:
+                discover_sandbox_binary(root / "missing-sandbox", env=env_all)
+            self.assertEqual(ctx_missing_cli.exception.code, "sandbox_binary_not_found")
+
+            # Non-executable binary must fail closed.
+            non_exec = root / "not-exec"
+            non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(non_exec, 0o644)
+            with self.assertRaises(SandboxError) as ctx_non_exec:
+                discover_sandbox_binary(non_exec, env=env_all)
+            self.assertEqual(ctx_non_exec.exception.code, "sandbox_binary_not_found")
+
+            # Missing everywhere must fail closed.
+            with self.assertRaises(SandboxError) as ctx_none:
+                discover_sandbox_binary(None, env={"PATH": ""})
+            self.assertEqual(ctx_none.exception.code, "sandbox_binary_not_found")
+
+    def test_run_stage2_golden_up_exec_down_argvs_and_json_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sbx_bin = self._make_executable(root / "agent-sandbox")
+            stage_dir = root / "stage2a"
+            stage_dir.mkdir()
+            policy_toml = root / "policy.toml"
+            policy_toml.write_text('[network]\nmode = "none"\n', encoding="utf-8")
+            state_dir = root / "sandbox-state-2a"
+
+            worker_payload = {"ok": True, "files": {"movie.mkv": {"ok": True}}}
+            runner = FakeRunner(
+                [
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                    ProcessResult(argv=(), returncode=0, stdout=json.dumps(worker_payload), stderr=""),
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                ]
+            )
+            adapter = AgentSandboxCliAdapter(runner, sandbox_bin=sbx_bin)
+            self.assertIsInstance(adapter, SandboxVerifierPort)
+
+            result = adapter.run_stage2(
+                "tq-0123456789ab-2a",
+                stage_dir,
+                policy_toml,
+                state_dir,
+                ("--mode", "remux", "--manifest", "/workspace/manifest.json"),
+                120.0,
+            )
+            self.assertEqual(result, worker_payload)
+            self.assertTrue(state_dir.is_dir())
+            self.assertEqual(len(runner.calls), 3)
+            self.assertEqual(
+                runner.calls[0][0],
+                (
+                    str(sbx_bin),
+                    "up",
+                    "--name",
+                    "tq-0123456789ab-2a",
+                    "--workspace",
+                    str(stage_dir),
+                    "--policy",
+                    str(policy_toml),
+                    "--state-dir",
+                    str(state_dir),
+                    "--net",
+                    "none",
+                ),
+            )
+            self.assertEqual(
+                runner.calls[1][0],
+                (
+                    str(sbx_bin),
+                    "exec",
+                    "--name",
+                    "tq-0123456789ab-2a",
+                    "--state-dir",
+                    str(state_dir),
+                    "--",
+                    VERIFIER_PYTHON_BIN,
+                    VERIFIER_ENTRYPOINT_PATH,
+                    "--mode",
+                    "remux",
+                    "--manifest",
+                    "/workspace/manifest.json",
+                ),
+            )
+            self.assertEqual(
+                runner.calls[2][0],
+                (
+                    str(sbx_bin),
+                    "down",
+                    "--name",
+                    "tq-0123456789ab-2a",
+                    "--state-dir",
+                    str(state_dir),
+                ),
+            )
+
+    def test_run_stage2_rejects_in_workspace_policy_or_state_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sbx_bin = self._make_executable(root / "agent-sandbox")
+            stage_dir = root / "stage2a"
+            stage_dir.mkdir()
+            policy_toml = root / "policy.toml"
+            policy_toml.write_text('[network]\nmode = "none"\n', encoding="utf-8")
+            state_dir = root / "sandbox-state-2a"
+
+            runner = FakeRunner([])
+            adapter = AgentSandboxCliAdapter(runner, sandbox_bin=sbx_bin)
+
+            with self.assertRaises(SandboxError) as ctx_pol:
+                adapter.run_stage2("tq-0123456789ab-2a", stage_dir, stage_dir / "policy.toml", state_dir, (), 30.0)
+            self.assertEqual(ctx_pol.exception.code, "sandbox_path_inside_workspace")
+
+            with self.assertRaises(SandboxError) as ctx_state:
+                adapter.run_stage2("tq-0123456789ab-2a", stage_dir, policy_toml, stage_dir / "state", (), 30.0)
+            self.assertEqual(ctx_state.exception.code, "sandbox_path_inside_workspace")
+            self.assertEqual(runner.calls, [])
+
+    def test_run_stage2_runs_down_in_finally_and_fails_closed_on_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sbx_bin = self._make_executable(root / "agent-sandbox")
+            stage_dir = root / "stage2a"
+            stage_dir.mkdir()
+            policy_toml = root / "policy.toml"
+            policy_toml.write_text('[network]\nmode = "none"\n', encoding="utf-8")
+            state_dir = root / "sandbox-state-2a"
+
+            # 1) exec non-zero exit still calls down in finally.
+            runner_exec_fail = FakeRunner(
+                [
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                    ProcessResult(argv=(), returncode=2, stdout="", stderr="worker failed"),
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                ]
+            )
+            adapter_exec_fail = AgentSandboxCliAdapter(runner_exec_fail, sandbox_bin=sbx_bin)
+            with self.assertRaises(SandboxError) as ctx_exec:
+                adapter_exec_fail.run_stage2("tq-0123456789ab-2a", stage_dir, policy_toml, state_dir, (), 30.0)
+            self.assertEqual(ctx_exec.exception.code, "sandbox_exec_failed")
+            self.assertEqual(len(runner_exec_fail.calls), 3)
+            self.assertEqual(runner_exec_fail.calls[2][0][1], "down")
+
+            # 2) invalid JSON output from exec fails closed and calls down in finally.
+            runner_bad_json = FakeRunner(
+                [
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                    ProcessResult(argv=(), returncode=0, stdout="not-json", stderr=""),
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                ]
+            )
+            adapter_bad_json = AgentSandboxCliAdapter(runner_bad_json, sandbox_bin=sbx_bin)
+            with self.assertRaises(SandboxError) as ctx_json:
+                adapter_bad_json.run_stage2("tq-0123456789ab-2a", stage_dir, policy_toml, state_dir, (), 30.0)
+            self.assertEqual(ctx_json.exception.code, "sandbox_invalid_json")
+            self.assertEqual(len(runner_bad_json.calls), 3)
+            self.assertEqual(runner_bad_json.calls[2][0][1], "down")
+
+            # 3) up non-zero exit fails closed and still calls down in finally.
+            runner_up_fail = FakeRunner(
+                [
+                    ProcessResult(argv=(), returncode=1, stdout="", stderr="policy error"),
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                ]
+            )
+            adapter_up_fail = AgentSandboxCliAdapter(runner_up_fail, sandbox_bin=sbx_bin)
+            with self.assertRaises(SandboxError) as ctx_up:
+                adapter_up_fail.run_stage2("tq-0123456789ab-2a", stage_dir, policy_toml, state_dir, (), 30.0)
+            self.assertEqual(ctx_up.exception.code, "sandbox_up_failed")
+            self.assertEqual(len(runner_up_fail.calls), 2)
+            self.assertEqual(runner_up_fail.calls[1][0][1], "down")
+
+            # 4) down non-zero exit after successful up+exec fails closed.
+            runner_down_fail = FakeRunner(
+                [
+                    ProcessResult(argv=(), returncode=0, stdout="", stderr=""),
+                    ProcessResult(argv=(), returncode=0, stdout='{"ok": true}', stderr=""),
+                    ProcessResult(argv=(), returncode=1, stdout="", stderr="rm failed"),
+                ]
+            )
+            adapter_down_fail = AgentSandboxCliAdapter(runner_down_fail, sandbox_bin=sbx_bin)
+            with self.assertRaises(SandboxError) as ctx_down:
+                adapter_down_fail.run_stage2("tq-0123456789ab-2a", stage_dir, policy_toml, state_dir, (), 30.0)
+            self.assertEqual(ctx_down.exception.code, "sandbox_down_failed")
 
 
 if __name__ == "__main__":
