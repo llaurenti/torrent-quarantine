@@ -421,10 +421,30 @@ def generate_synthetic_fixture(
     return {"schema_version": SCHEMA_VERSION, "mode": "generate-fixture", "ok": True, "kind": kind, "output": str(output_path)}
 
 
+def run_sandbox_probe(*, route_table_path: Path = Path("/proc/net/route"), readonly_probe_dir: Path = Path("/opt/tq")) -> dict[str, Any]:
+    """Verify Stage 2 offline netns (no non-loopback routes) and read-only ``/opt/tq``."""
+    routes: list[str] = []
+    if route_table_path.is_file():
+        for line in route_table_path.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+            parts = line.split()
+            if parts and parts[0] != "lo":
+                routes.append(parts[0])
+    probe_file = readonly_probe_dir / ".tq-ro-probe"
+    try:
+        fd = os.open(probe_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        ro = True
+    else:
+        os.close(fd)
+        _unlink_if_exists(probe_file)
+        ro = False
+    return {"schema_version": SCHEMA_VERSION, "mode": "sandbox-probe", "ok": (not routes) and ro, "non_loopback_routes": routes, "opt_tq_readonly": ro}
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the Stage 2 verifier worker CLI argument parser."""
     parser = argparse.ArgumentParser(prog="verifier_worker", description="Stage 2 offline MKV CDR and audit worker")
-    parser.add_argument("--mode", required=True, choices=("remux", "audit", "generate-fixture"))
+    parser.add_argument("--mode", required=True, choices=("remux", "audit", "generate-fixture", "sandbox-probe"))
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--kind", choices=("clean", "weaponized"), default=None)
     parser.add_argument("--output", type=Path, default=None)
@@ -448,7 +468,9 @@ def main(
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     try:
-        if ns.mode == "generate-fixture":
+        if ns.mode == "sandbox-probe":
+            payload = run_sandbox_probe()
+        elif ns.mode == "generate-fixture":
             if ns.kind is None or ns.output is None:
                 raise MediaVerificationError("--kind and --output are required for --mode generate-fixture", code="worker_invalid_args")
             payload = generate_synthetic_fixture(ns.kind, ns.output, proc_runner)

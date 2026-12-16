@@ -1,5 +1,76 @@
 # torrent-quarantine
 
-Two-stage quarantined magnet downloader, `.mkv`/`.srt` verifier, and lossless Content Disarm & Reconstruction (CDR) remux pipeline built with Python 3.12+ standard library, rootless Podman (`net-guard` `nftables` LAN/loopback block), and `agent-sandbox` (`--net none`).
+Two-stage quarantined magnet downloader, `.mkv`/`.srt` verifier, and lossless Content Disarm & Reconstruction (CDR) remux pipeline built with Python 3.12+ standard library only, rootless Podman (`net-guard` `nftables` LAN/loopback block), and `agent-sandbox` (`--net none`).
 
-See [SPEC.md](SPEC.md) once finalized.
+See [SPEC.md](SPEC.md) and [CONSTITUTION.md](CONSTITUTION.md) for the full threat model, invariants (`I1..I10`), and architecture.
+
+## Architecture Overview
+
+1. **Stage 1 (`net-guard` + `aria2c`, rootless Podman):**
+   - IPv4-only `net-guard` container (`pasta:-4,--no-map-gw,--map-host-loopback,none`) enforces `nftables` drops for loopback, RFC1918, CGNAT, link-local, and multicast ranges.
+   - Phase 1a fetches `.torrent` metadata using a host-rebuilt canonical `magnet:?xt=urn:btih:...` URI.
+   - Host runs a fail-closed pure-stdlib bencode parser + Preflight Policy Gate (verifying `SHA-1(info) == btih`, rejecting path traversal / `.utf-8` mismatches / BiDi spoofing, hard-rejecting 35 suspicious executable sibling extensions by default, and selecting only `.mkv`/`.srt`).
+   - Phase 1b downloads only selected file indices from a host-rebuilt minimal `.torrent` under a host disk-budget watchdog and tears down Stage 1 containers before host inspection.
+2. **Stage 2 (`agent-sandbox --net none` + Host SRT CDR):**
+   - External `.srt` subtitles are verified and canonically reconstructed in pure-stdlib host Python.
+   - **Stage 2a** runs `ffprobe`, a 3-point `ffmpeg` decode smoke test, and lossless stream-copy CDR remux (`-c:v copy -c:a copy`, stripping attachments, `attached_pic`, data streams, chapters, global/stream tags, and converting `ASS`/`SSA` -> `SRT`).
+   - **Stage 2b** runs a separate, fresh `agent-sandbox --net none` `ffprobe` audit over the staged `.mkv` files before atomic non-clobbering host promotion (`temp + fsync + os.link`, mode `0644`) and `<job_id>.quarantine-report.json` commit marker output.
+
+## Requirements
+
+- Python `>= 3.12` (zero third-party pip dependencies)
+- Rootless `podman` (with `pasta` / `netavark`) for Stage 1 and building images
+- `agent-sandbox` CLI on `PATH`, `AGENT_SANDBOX_BIN`, or `--sandbox-bin` for Stage 2
+
+## Quickstart & CLI Examples
+
+All CLI examples below are exercised against `torrent_quarantine.cli.build_parser()` in `tests/test_cli_and_verify.py`.
+
+### 1. Build Local Container Images
+
+```bash
+bin/torrent-quarantine build
+bin/torrent-quarantine build --json
+```
+
+### 2. Inspect a `.torrent` File (Offline Preflight Dry-Run)
+
+```bash
+bin/torrent-quarantine inspect-torrent ./release.torrent --json
+bin/torrent-quarantine inspect-torrent ./release.torrent --allow-suspicious-siblings --max-size 10GiB --max-files 16
+```
+
+### 3. Verify and CDR-Remux Local `.mkv` / `.srt` Files
+
+```bash
+bin/torrent-quarantine verify-local ./untrusted-media --output-dir ./clean-media --json
+bin/torrent-quarantine verify-local ./movie.mkv --output-dir ./clean-media --allow-bitmap-subs --max-size 20GiB --timeout 1800
+```
+
+### 4. Fetch a Magnet URI Through Stage 1 + Stage 2 Quarantine
+
+```bash
+bin/torrent-quarantine fetch "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" --output-dir ./clean-media --json
+bin/torrent-quarantine fetch "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" --output-dir ./clean-media --max-size 15GiB --max-files 12 --timeout 3600 --metadata-timeout 120
+```
+
+### 5. Run the Live Container Verification Suite (`Q1..Q5`)
+
+```bash
+bin/torrent-quarantine verify --json
+bin/torrent-quarantine verify --timeout 180 --sandbox-bin agent-sandbox --json
+```
+
+## Structured JSON Envelopes (`--json`)
+
+Every subcommand exits `0` on success and `2` on any CLI, policy, security, verification, or runtime failure:
+
+- Success: `{"schema_version": 1, "ok": true, "command": "...", "data": { ... }}`
+- Failure (exit `2`): `{"schema_version": 1, "ok": false, "command": "...", "error": {"code": "...", "message": "...", "details": { ... }}}`
+
+## Offline Invariant & Test Gate
+
+```bash
+python3 scripts/check_invariants.py --no-tests
+python3 scripts/check_invariants.py
+```

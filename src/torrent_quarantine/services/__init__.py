@@ -24,17 +24,25 @@ from torrent_quarantine.services.promotion import (
     walk_regular_files_no_symlinks,
     write_sandbox_policy_toml,
 )
+from torrent_quarantine.services.verify_suite import (
+    ProbeResult,
+    VerifySuiteResult,
+    run_verify_suite,
+)
 
 __all__ = [
     "PipelineResult",
+    "ProbeResult",
     "PromotionItem",
     "PromotionResult",
+    "VerifySuiteResult",
     "compute_file_sha256",
     "fetch_magnet",
     "inspect_torrent",
     "lstat_regular_file",
     "promote_files_atomically",
     "render_sandbox_policy_toml",
+    "run_verify_suite",
     "safe_rmtree",
     "sanitize_worker_string",
     "sanitize_worker_strings",
