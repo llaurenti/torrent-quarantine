@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torrent-quarantine"
+version = "0.1.0"
+description = "Two-stage quarantined magnet downloader, MKV/SRT verifier, and lossless CDR remux pipeline on rootless Podman and agent-sandbox."
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.12"
+
+[project.scripts]
+torrent-quarantine = "torrent_quarantine.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.invariants]
+max_module_lines = 500
+driving_adapters = []
+secret_scan_ignore = []
+line_ratchet = {}
+allowed_skips = {}

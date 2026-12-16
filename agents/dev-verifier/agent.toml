@@ -1,0 +1,27 @@
+[agent]
+id = "dev-verifier"
+name = "Torrent Quarantine Independent Verifier"
+role = "0-token independent verifier running check_invariants.py and protected-path diff checks"
+model_tier = "none"
+tags = ["torrent-quarantine", "verifier"]
+
+[instructions]
+playbook = "agents/dev-verifier/PLAYBOOK.md"
+context_files = ["CONSTITUTION.md"]
+
+[sandbox]
+policy = "none"
+
+[bus]
+node_id = "workstation"
+capabilities = ["mesh.dev.verifier"]
+subscribes = ["role:mesh.dev.verifier"]
+emits_allowed = ["role:human.approver", "role:mesh.dev.executor", "topic:mesh.verify"]
+claim_lease_seconds = 300
+discovery_ttl_seconds = 600
+
+[resources]
+workspace_strategy = "none"
+
+[budget]
+max_runs_per_day = 30
