@@ -36,5 +36,5 @@ lease_ttl_seconds = 900
 required_pools = ["pool:worktree-slots:2"]
 
 [budget]
-max_runs_per_day = 20
+max_runs_per_day = 50
 max_cost_usd_per_day = 5.0
