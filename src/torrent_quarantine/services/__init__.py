@@ -1,5 +1,11 @@
 """Use-case services layer for torrent-quarantine (imports: stdlib, domain, ports)."""
 
+from torrent_quarantine.services.pipeline import (
+    PipelineResult,
+    fetch_magnet,
+    inspect_torrent,
+    verify_local,
+)
 from torrent_quarantine.services.promotion import (
     PromotionItem,
     PromotionResult,
@@ -20,9 +26,12 @@ from torrent_quarantine.services.promotion import (
 )
 
 __all__ = [
+    "PipelineResult",
     "PromotionItem",
     "PromotionResult",
     "compute_file_sha256",
+    "fetch_magnet",
+    "inspect_torrent",
     "lstat_regular_file",
     "promote_files_atomically",
     "render_sandbox_policy_toml",
@@ -33,6 +42,7 @@ __all__ = [
     "validate_mkv_staging_dir",
     "verify_directory_hashes",
     "verify_file_sha256",
+    "verify_local",
     "verify_regular_file_no_symlinks",
     "walk_regular_files_no_symlinks",
     "write_sandbox_policy_toml",
