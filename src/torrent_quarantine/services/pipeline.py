@@ -14,8 +14,15 @@ from typing import Any
 from torrent_quarantine import domain
 from torrent_quarantine.domain.models import JobMode
 from torrent_quarantine.ports.runtime import DownloaderRuntimePort, NetworkPlanePort, SandboxVerifierPort
+from torrent_quarantine.ports.state import JobStateStorePort, ProgressReporterPort
 from torrent_quarantine.ports.system import ClockPort, IdGeneratorPort
 from torrent_quarantine.services import promotion as promo
+from torrent_quarantine.services.job_lifecycle import (
+    JobTracker,
+    defer_interrupt_signals,
+    lifecycle_scope,
+    run_stage1b_download,
+)
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -120,13 +127,6 @@ def _create_job_dir(work_root: Path, job_id: str) -> Path:
     return job_dir
 
 
-def _finalize_job_dir(job_dir: Path, *, succeeded: bool, keep_on_fail: bool) -> None:
-    if succeeded or not keep_on_fail:
-        promo.safe_rmtree(job_dir)
-    elif os.path.lexists(job_dir):
-        os.chmod(job_dir, 0o700)
-
-
 def _require_single_regular_torrent(meta_dir: Path) -> Path:
     with os.scandir(meta_dir) as it:
         entries = sorted(it, key=lambda entry: entry.name)
@@ -221,7 +221,8 @@ def _process_srt_files(
 
 
 def _process_mkv_files(
-    job_id: str, job_dir: Path, mkv_names: Sequence[str], sandbox: SandboxVerifierPort, policy: domain.PolicyConfig
+    job_id: str, job_dir: Path, mkv_names: Sequence[str], sandbox: SandboxVerifierPort, policy: domain.PolicyConfig,
+    tracker: JobTracker | None = None,
 ) -> tuple[list[promo.PromotionItem], list[domain.FileReportEntry]]:
     stage2a_dir, stage2b_dir = job_dir / "stage2a", job_dir / "stage2b"
     stage2a_raw_dir, stage2a_staging_dir, stage2b_raw_dir = stage2a_dir / "raw", stage2a_dir / "staging", stage2b_dir / "raw"
@@ -232,6 +233,8 @@ def _process_mkv_files(
     for name in mkv_names:
         os.chmod(stage2a_raw_dir / name, 0o444)
 
+    if tracker is not None:
+        tracker.start_stage2a(len(mkv_names))
     raw_2a_hashes, stage2a_files = _run_sandbox_phase(
         sandbox=sandbox, phase_job_id=f"{job_id}-2a", mode="remux", stage_dir=stage2a_dir, raw_dir=stage2a_raw_dir,
         policy_toml=policy_toml, state_dir=job_dir / "sandbox-state-2a", mkv_names=mkv_names, policy=policy,
@@ -241,6 +244,8 @@ def _process_mkv_files(
     for name in mkv_names:
         _copy_regular_file(staged_map[name][0], stage2b_raw_dir / name, mode=0o444)
 
+    if tracker is not None:
+        tracker.start_stage2b(len(mkv_names))
     raw_2b_hashes, stage2b_files = _run_sandbox_phase(
         sandbox=sandbox, phase_job_id=f"{job_id}-2b", mode="audit", stage_dir=stage2b_dir, raw_dir=stage2b_raw_dir,
         policy_toml=policy_toml, state_dir=job_dir / "sandbox-state-2b", mkv_names=mkv_names, policy=policy,
@@ -275,7 +280,7 @@ def _process_mkv_files(
 def _run_stage2_and_promote(
     *, job_id: str, mode: JobMode, job_dir: Path, output_dir: Path, mkv_names: Sequence[str],
     srt_items: Sequence[tuple[str, Path]], sandbox: SandboxVerifierPort, clock: ClockPort,
-    policy: domain.PolicyConfig, preflight: domain.PreflightDecision | None,
+    policy: domain.PolicyConfig, preflight: domain.PreflightDecision | None, tracker: JobTracker | None = None,
 ) -> PipelineResult:
     promotion_items: list[promo.PromotionItem] = []
     report_entries: list[domain.FileReportEntry] = []
@@ -284,7 +289,7 @@ def _run_stage2_and_promote(
         promotion_items.extend(srt_promos)
         report_entries.extend(srt_reports)
     if mkv_names:
-        mkv_promos, mkv_reports = _process_mkv_files(job_id, job_dir, mkv_names, sandbox, policy)
+        mkv_promos, mkv_reports = _process_mkv_files(job_id, job_dir, mkv_names, sandbox, policy, tracker=tracker)
         promotion_items.extend(mkv_promos)
         report_entries.extend(mkv_reports)
 
@@ -292,8 +297,45 @@ def _run_stage2_and_promote(
         schema_version=domain.SCHEMA_VERSION, job_id=job_id, mode=mode, created_at_utc=clock.now_utc().isoformat(),
         policy=policy.to_dict(), files=tuple(report_entries), preflight=preflight.to_dict() if preflight is not None else None,
     )
-    promotion_result = promo.promote_files_atomically(promotion_items, output_dir, job_id, report)
+    if tracker is not None:
+        tracker.start_promoting(len(promotion_items))
+    with defer_interrupt_signals():
+        promotion_result = promo.promote_files_atomically(promotion_items, output_dir, job_id, report)
+    if tracker is not None:
+        tracker.record_completed(promotion_result.report_path, promotion_result.promoted_paths)
     return PipelineResult(job_id=job_id, mode=mode, report=report, promotion=promotion_result, preflight=preflight)
+
+
+def isolate_and_promote_fetched_files(
+    *, job_id: str, job_dir: Path, dl_dir: Path, output_dir: Path, preflight: domain.PreflightDecision,
+    sandbox: SandboxVerifierPort, clock: ClockPort, policy: domain.PolicyConfig, tracker: JobTracker | None = None,
+) -> PipelineResult:
+    """Move only preflight-approved files out of dl/, wipe dl/, run Stage 2a/2b/SRT, and promote atomically."""
+    stage2a_raw_dir, srt_raw_dir = job_dir / "stage2a" / "raw", job_dir / "srt-raw"
+    stage2a_raw_dir.mkdir(parents=True, exist_ok=True)
+    srt_raw_dir.mkdir(parents=True, exist_ok=True)
+    mkv_names: list[str] = []
+    srt_items: list[tuple[str, Path]] = []
+    total_actual_bytes = 0
+    for entry in preflight.selected_files:
+        assert entry.promoted_name is not None
+        src_path, st = promo.verify_regular_file_no_symlinks(dl_dir, entry.rel_path)
+        _check_file_size(entry.rel_path, entry.kind, st.st_size, policy, for_download=True)
+        total_actual_bytes += st.st_size
+        if total_actual_bytes > policy.max_total_bytes:
+            raise domain.PromotionError("downloaded total bytes exceed max_total_bytes", code="download_total_too_large")
+        if entry.kind == "mkv":
+            os.replace(src_path, stage2a_raw_dir / entry.promoted_name)
+            mkv_names.append(entry.promoted_name)
+        else:
+            dst = srt_raw_dir / entry.promoted_name
+            os.replace(src_path, dst)
+            srt_items.append((entry.promoted_name, dst))
+    promo.safe_rmtree(dl_dir)
+    return _run_stage2_and_promote(
+        job_id=job_id, mode="fetch", job_dir=job_dir, output_dir=output_dir, mkv_names=mkv_names,
+        srt_items=srt_items, sandbox=sandbox, clock=clock, policy=policy, preflight=preflight, tracker=tracker,
+    )
 
 
 def inspect_torrent(
@@ -312,19 +354,25 @@ def fetch_magnet(
     magnet_uri: str, output_dir: Path, *, work_root: Path, network_plane: NetworkPlanePort,
     downloader: DownloaderRuntimePort, sandbox: SandboxVerifierPort, clock: ClockPort,
     id_generator: IdGeneratorPort, policy: domain.PolicyConfig | None = None,
+    state_store: JobStateStorePort | None = None, progress_reporter: ProgressReporterPort | None = None,
 ) -> PipelineResult:
     """Execute the full two-stage quarantined magnet download, CDR, audit, and promotion pipeline."""
     cfg = policy if policy is not None else domain.PolicyConfig()
     parsed_magnet = domain.parse_magnet(magnet_uri)
     job_id = id_generator.new_job_id()
     job_dir = _create_job_dir(work_root, job_id)
-    succeeded = False
-    try:
+    tracker = JobTracker(
+        job_id=job_id, mode="fetch", output_dir=output_dir, policy=cfg, clock=clock,
+        state_store=state_store, progress_reporter=progress_reporter,
+        btih=parsed_magnet.infohash_hex, title=parsed_magnet.display_name,
+    )
+    with lifecycle_scope(tracker, job_dir, keep_on_fail=cfg.keep_quarantine_on_fail):
         meta_dir, meta_clean_dir, dl_dir = job_dir / "meta", job_dir / "meta-clean", job_dir / "dl"
         for subdir in (meta_dir, meta_clean_dir, dl_dir):
             subdir.mkdir(mode=0o755)
-
+        tracker.start_fetching_metadata(btih=parsed_magnet.infohash_hex, title=parsed_magnet.display_name)
         netguard = network_plane.start_netguard(job_id, cfg)
+        netguard_stopped = False
         try:
             network_plane.verify_netguard_ready(netguard, float(cfg.metadata_timeout_seconds))
             downloader.fetch_metadata(job_id, parsed_magnet.canonical_uri, meta_dir, netguard, cfg)
@@ -336,6 +384,7 @@ def fetch_magnet(
                 raw_torrent, max_bytes=cfg.max_torrent_bytes, max_depth=cfg.max_bencode_depth, max_items=cfg.max_bencode_items
             )
             preflight = domain.evaluate_preflight(parsed_torrent, cfg, expected_infohash_hex=parsed_magnet.infohash_hex)
+            tracker.record_preflight(preflight)
             trackers = domain.collect_torrent_trackers(parsed_magnet.trackers, parsed_torrent)
             minimal_bytes = domain.build_minimal_torrent(
                 parsed_torrent.raw_info_bytes, announce_list=trackers,
@@ -343,41 +392,23 @@ def fetch_magnet(
             )
             minimal_torrent = meta_clean_dir / "job.torrent"
             _write_regular_bytes(minimal_torrent, minimal_bytes, mode=0o444)
-            downloader.download_selected(job_id, minimal_torrent, preflight.selected_indices, dl_dir, netguard, cfg)
+            try:
+                run_stage1b_download(
+                    job_id=job_id, downloader=downloader, network_plane=network_plane, netguard=netguard,
+                    minimal_torrent=minimal_torrent, selected_indices=preflight.selected_indices,
+                    dl_dir=dl_dir, policy=cfg, expected_total_bytes=preflight.selected_total_bytes, tracker=tracker,
+                )
+            except domain.JobPausedError:
+                netguard_stopped = True
+                raise
         finally:
-            network_plane.stop_netguard(netguard)
+            if not netguard_stopped:
+                network_plane.stop_netguard(netguard)
 
-        # Bit-boundary isolation: move ONLY preflight-approved files out of dl/, then wipe dl/.
-        stage2a_raw_dir, srt_raw_dir = job_dir / "stage2a" / "raw", job_dir / "srt-raw"
-        stage2a_raw_dir.mkdir(parents=True, exist_ok=True)
-        srt_raw_dir.mkdir(parents=True, exist_ok=True)
-        mkv_names: list[str] = []
-        srt_items: list[tuple[str, Path]] = []
-        total_actual_bytes = 0
-        for entry in preflight.selected_files:
-            assert entry.promoted_name is not None
-            src_path, st = promo.verify_regular_file_no_symlinks(dl_dir, entry.rel_path)
-            _check_file_size(entry.rel_path, entry.kind, st.st_size, cfg, for_download=True)
-            total_actual_bytes += st.st_size
-            if total_actual_bytes > cfg.max_total_bytes:
-                raise domain.PromotionError("downloaded total bytes exceed max_total_bytes", code="download_total_too_large")
-            if entry.kind == "mkv":
-                os.replace(src_path, stage2a_raw_dir / entry.promoted_name)
-                mkv_names.append(entry.promoted_name)
-            else:
-                dst = srt_raw_dir / entry.promoted_name
-                os.replace(src_path, dst)
-                srt_items.append((entry.promoted_name, dst))
-        promo.safe_rmtree(dl_dir)
-
-        result = _run_stage2_and_promote(
-            job_id=job_id, mode="fetch", job_dir=job_dir, output_dir=output_dir,
-            mkv_names=mkv_names, srt_items=srt_items, sandbox=sandbox, clock=clock, policy=cfg, preflight=preflight,
+        return isolate_and_promote_fetched_files(
+            job_id=job_id, job_dir=job_dir, dl_dir=dl_dir, output_dir=output_dir,
+            preflight=preflight, sandbox=sandbox, clock=clock, policy=cfg, tracker=tracker,
         )
-        succeeded = True
-        return result
-    finally:
-        _finalize_job_dir(job_dir, succeeded=succeeded, keep_on_fail=cfg.keep_quarantine_on_fail)
 
 
 def _collect_local_inputs(input_path: Path, policy: domain.PolicyConfig) -> list[tuple[str, str, Path]]:
@@ -417,6 +448,7 @@ def _collect_local_inputs(input_path: Path, policy: domain.PolicyConfig) -> list
 def verify_local(
     input_path: Path, output_dir: Path, *, work_root: Path, sandbox: SandboxVerifierPort,
     clock: ClockPort, id_generator: IdGeneratorPort, policy: domain.PolicyConfig | None = None,
+    state_store: JobStateStorePort | None = None, progress_reporter: ProgressReporterPort | None = None,
 ) -> PipelineResult:
     """Copy local untrusted .mkv/.srt files without mutation, run CDR + audit, and promote atomically."""
     cfg = policy if policy is not None else domain.PolicyConfig()
@@ -424,8 +456,11 @@ def verify_local(
     promoted_names = domain.disambiguate_flat_filenames([rel_name for _, rel_name, _ in collected])
     job_id = id_generator.new_job_id()
     job_dir = _create_job_dir(work_root, job_id)
-    succeeded = False
-    try:
+    tracker = JobTracker(
+        job_id=job_id, mode="verify-local", output_dir=output_dir, policy=cfg, clock=clock,
+        state_store=state_store, progress_reporter=progress_reporter, title=input_path.name,
+    )
+    with lifecycle_scope(tracker, job_dir, keep_on_fail=cfg.keep_quarantine_on_fail):
         stage2a_raw_dir, srt_raw_dir = job_dir / "stage2a" / "raw", job_dir / "srt-raw"
         mkv_names: list[str] = []
         srt_items: list[tuple[str, Path]] = []
@@ -438,11 +473,7 @@ def verify_local(
                 _copy_regular_file(src_path, dst, mode=0o600)
                 srt_items.append((promoted_name, dst))
 
-        result = _run_stage2_and_promote(
+        return _run_stage2_and_promote(
             job_id=job_id, mode="verify-local", job_dir=job_dir, output_dir=output_dir,
-            mkv_names=mkv_names, srt_items=srt_items, sandbox=sandbox, clock=clock, policy=cfg, preflight=None,
+            mkv_names=mkv_names, srt_items=srt_items, sandbox=sandbox, clock=clock, policy=cfg, preflight=None, tracker=tracker,
         )
-        succeeded = True
-        return result
-    finally:
-        _finalize_job_dir(job_dir, succeeded=succeeded, keep_on_fail=cfg.keep_quarantine_on_fail)

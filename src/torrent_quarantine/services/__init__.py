@@ -1,9 +1,18 @@
 """Use-case services layer for torrent-quarantine (imports: stdlib, domain, ports)."""
 
+from torrent_quarantine.services.job_lifecycle import (
+    STATE_WRITE_INTERVAL_SECONDS,
+    JobTracker,
+    defer_interrupt_signals,
+    lifecycle_scope,
+    mask_interrupt_signals,
+    run_stage1b_download,
+)
 from torrent_quarantine.services.pipeline import (
     PipelineResult,
     fetch_magnet,
     inspect_torrent,
+    isolate_and_promote_fetched_files,
     verify_local,
 )
 from torrent_quarantine.services.promotion import (
@@ -31,17 +40,24 @@ from torrent_quarantine.services.verify_suite import (
 )
 
 __all__ = [
+    "JobTracker",
     "PipelineResult",
     "ProbeResult",
     "PromotionItem",
     "PromotionResult",
+    "STATE_WRITE_INTERVAL_SECONDS",
     "VerifySuiteResult",
     "compute_file_sha256",
+    "defer_interrupt_signals",
     "fetch_magnet",
     "inspect_torrent",
+    "isolate_and_promote_fetched_files",
+    "lifecycle_scope",
     "lstat_regular_file",
+    "mask_interrupt_signals",
     "promote_files_atomically",
     "render_sandbox_policy_toml",
+    "run_stage1b_download",
     "run_verify_suite",
     "safe_rmtree",
     "sanitize_worker_string",
