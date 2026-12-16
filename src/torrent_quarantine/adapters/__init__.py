@@ -1,5 +1,12 @@
 """Concrete I/O and container runtime adapters (imports: stdlib, domain, ports)."""
 
+from torrent_quarantine.adapters.progress_stderr import (
+    DEFAULT_NON_TTY_INTERVAL_SECONDS,
+    DEFAULT_TERMINAL_COLUMNS,
+    DEFAULT_TTY_INTERVAL_SECONDS,
+    NullProgressReporter,
+    StderrProgressRenderer,
+)
 from torrent_quarantine.adapters.runtime_aria2 import (
     DOWNLOADER_TMPFS_RUN,
     DOWNLOADER_TMPFS_TMP,
@@ -70,9 +77,12 @@ __all__ = [
     "AGENT_SANDBOX_DEFAULT_NAME",
     "AGENT_SANDBOX_ENV_VAR",
     "DEFAULT_FIXTURE_TIMEOUT_SECONDS",
+    "DEFAULT_NON_TTY_INTERVAL_SECONDS",
     "DEFAULT_PROBE_TIMEOUT_SECONDS",
     "DEFAULT_REMUX_TIMEOUT_SECONDS",
     "DEFAULT_SMOKE_TIMEOUT_SECONDS",
+    "DEFAULT_TERMINAL_COLUMNS",
+    "DEFAULT_TTY_INTERVAL_SECONDS",
     "DOWNLOADER_TMPFS_RUN",
     "DOWNLOADER_TMPFS_TMP",
     "FileJobStateStore",
@@ -86,12 +96,14 @@ __all__ = [
     "NETGUARD_PIDS_LIMIT",
     "NETGUARD_TMPFS_RUN",
     "NETGUARD_TMPFS_TMP",
+    "NullProgressReporter",
     "PAUSE_FLAG_FILENAME",
     "PodmanAria2Adapter",
     "PodmanNetguardAdapter",
     "REQUIRED_EGRESS_CIDRS",
     "REQUIRED_READY_CIDRS",
     "STATE_FILENAME",
+    "StderrProgressRenderer",
     "SubprocessProcess",
     "SubprocessRunner",
     "SystemClock",

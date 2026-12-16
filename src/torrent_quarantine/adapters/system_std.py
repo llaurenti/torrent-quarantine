@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import codecs
 from collections import deque
+import os
 import subprocess
 import threading
 import time
@@ -10,12 +12,12 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO
+from typing import IO
 
 from torrent_quarantine.domain.models import ProcessResult
 
 _MAX_DRAIN_CHARS = 256 * 1024
-_DRAIN_CHUNK_CHARS = 8192
+_DRAIN_READ_BYTES = 4096
 
 
 class SystemClock:
@@ -44,11 +46,11 @@ class UuidIdGenerator:
 
 
 class _StreamDrainer:
-    """Continuously drain a child text pipe into a bounded tail buffer."""
+    """Continuously drain a child binary pipe via os.read into a bounded tail buffer."""
 
-    def __init__(self, stream: TextIO | None, *, max_chars: int = _MAX_DRAIN_CHARS) -> None:
+    def __init__(self, stream: IO[bytes] | None, *, max_chars: int = _MAX_DRAIN_CHARS) -> None:
         self._stream = stream
-        self._max_chars = max_chars
+        self._max_chars = max(0, max_chars)
         self._chunks: deque[str] = deque()
         self._buffered_chars = 0
         self._lock = threading.Lock()
@@ -57,21 +59,47 @@ class _StreamDrainer:
             self._thread = threading.Thread(target=self._drain, daemon=True)
             self._thread.start()
 
+    def _append_text(self, text: str) -> None:
+        if not text or self._max_chars == 0:
+            return
+        with self._lock:
+            if len(text) >= self._max_chars:
+                tail = text[-self._max_chars :]
+                self._chunks.clear()
+                self._chunks.append(tail)
+                self._buffered_chars = len(tail)
+                return
+            self._chunks.append(text)
+            self._buffered_chars += len(text)
+            overflow = self._buffered_chars - self._max_chars
+            while overflow > 0 and self._chunks:
+                head = self._chunks[0]
+                if len(head) <= overflow:
+                    self._chunks.popleft()
+                    self._buffered_chars -= len(head)
+                    overflow -= len(head)
+                else:
+                    self._chunks[0] = head[overflow:]
+                    self._buffered_chars -= overflow
+                    overflow = 0
+
     def _drain(self) -> None:
         stream = self._stream
         if stream is None:
             return
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
+            fd = stream.fileno()
             while True:
-                chunk = stream.read(_DRAIN_CHUNK_CHARS)
-                if not chunk:
+                raw = os.read(fd, _DRAIN_READ_BYTES)
+                if not raw:
                     break
-                with self._lock:
-                    self._chunks.append(chunk)
-                    self._buffered_chars += len(chunk)
-                    while self._buffered_chars > self._max_chars and self._chunks:
-                        dropped = self._chunks.popleft()
-                        self._buffered_chars -= len(dropped)
+                text = decoder.decode(raw, final=False)
+                if text:
+                    self._append_text(text)
+            trailing = decoder.decode(b"", final=True)
+            if trailing:
+                self._append_text(trailing)
         except OSError:
             pass  # allow-silent-except: pipe may close concurrently when child is killed
         finally:
@@ -80,18 +108,34 @@ class _StreamDrainer:
             except OSError:
                 pass  # allow-silent-except: ignore close race on terminated child pipe
 
+    def peek_tail(self, max_chars: int = 8192) -> str:
+        """Return up to ``max_chars`` of the latest buffered text without blocking."""
+        if max_chars <= 0:
+            return ""
+        with self._lock:
+            if self._buffered_chars <= max_chars:
+                return "".join(self._chunks)
+            needed = max_chars
+            parts: list[str] = []
+            for chunk in reversed(self._chunks):
+                if len(chunk) >= needed:
+                    parts.append(chunk[-needed:])
+                    break
+                parts.append(chunk)
+                needed -= len(chunk)
+            parts.reverse()
+            return "".join(parts)
+
     def collect(self, *, join_timeout_s: float = 2.0) -> str:
         if self._thread is not None:
             self._thread.join(timeout=join_timeout_s)
-        with self._lock:
-            text = "".join(self._chunks)
-        return text[-self._max_chars :] if len(text) > self._max_chars else text
+        return self.peek_tail(self._max_chars)
 
 
 class SubprocessProcess:
-    """Spawned child process handle implementing ``RunningProcess``."""
+    """Spawned child process handle implementing ``PeekableRunningProcess``."""
 
-    def __init__(self, proc: subprocess.Popen[str], argv: tuple[str, ...]) -> None:
+    def __init__(self, proc: subprocess.Popen[bytes], argv: tuple[str, ...]) -> None:
         self._proc = proc
         self._argv = argv
         self._stdout_drain = _StreamDrainer(proc.stdout)
@@ -105,6 +149,10 @@ class SubprocessProcess:
     def poll(self) -> int | None:
         """Return the exit code if terminated, or ``None`` if still running."""
         return self._proc.poll()
+
+    def peek_stdout_tail(self, max_chars: int = 8192) -> str:
+        """Return up to ``max_chars`` of the latest captured stdout without blocking."""
+        return self._stdout_drain.peek_tail(max_chars)
 
     def wait(self, timeout_s: float | None = None) -> ProcessResult:
         """Wait for the process to exit and return bounded drained stdout/stderr."""
@@ -181,9 +229,8 @@ class SubprocessRunner:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            text=False,
+            bufsize=0,
             cwd=cwd,
             env=dict(env) if env is not None else None,
         )
