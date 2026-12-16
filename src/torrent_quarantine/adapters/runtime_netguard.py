@@ -13,6 +13,7 @@ from torrent_quarantine.domain.errors import ContainerRuntimeError
 from torrent_quarantine.domain.models import DEFAULT_NETGUARD_IMAGE, NetguardHandle, PolicyConfig
 from torrent_quarantine.ports.system import ClockPort, ProcessRunnerPort
 
+NETGUARD_CONTAINER_PREFIX = "tq-netguard-"
 NETGUARD_NETWORK_ARG = "pasta:-4,--no-map-gw,--map-host-loopback,none"
 NETGUARD_DNS_SERVERS = ("1.1.1.1", "9.9.9.9")
 NETGUARD_TMPFS_RUN = "/run:rw,noexec,nosuid,nodev,size=16m,mode=1777"
@@ -308,7 +309,7 @@ class PodmanNetguardAdapter:
     def start_netguard(self, job_id: str, policy: PolicyConfig) -> NetguardHandle:
         """Start an isolated IPv4-only Stage 1 net-guard container for ``job_id``."""
         safe_job_id = _validate_safe_token(job_id, "job_id")
-        container_name = f"tq-netguard-{safe_job_id}"
+        container_name = f"{NETGUARD_CONTAINER_PREFIX}{safe_job_id}"
         argv = build_netguard_run_argv(container_name, policy.netguard_image, podman_bin=self._podman_bin)
         try:
             result = self._runner.run(argv, timeout_s=float(policy.metadata_timeout_seconds))

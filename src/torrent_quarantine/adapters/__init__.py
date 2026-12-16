@@ -1,5 +1,12 @@
 """Concrete I/O and container runtime adapters (imports: stdlib, domain, ports)."""
 
+from torrent_quarantine.adapters.aria2_control import (
+    DL_FETCH_CONTAINER_PREFIX,
+    DL_META_CONTAINER_PREFIX,
+    PodmanContainerController,
+    build_aria2_resume_argv,
+    run_stage1b_observed,
+)
 from torrent_quarantine.adapters.progress_stderr import (
     DEFAULT_NON_TTY_INTERVAL_SECONDS,
     DEFAULT_TERMINAL_COLUMNS,
@@ -18,6 +25,7 @@ from torrent_quarantine.adapters.runtime_aria2 import (
     measure_directory_bytes,
 )
 from torrent_quarantine.adapters.runtime_netguard import (
+    NETGUARD_CONTAINER_PREFIX,
     NETGUARD_CPUS,
     NETGUARD_DNS_SERVERS,
     NETGUARD_MEMORY,
@@ -83,12 +91,15 @@ __all__ = [
     "DEFAULT_SMOKE_TIMEOUT_SECONDS",
     "DEFAULT_TERMINAL_COLUMNS",
     "DEFAULT_TTY_INTERVAL_SECONDS",
+    "DL_FETCH_CONTAINER_PREFIX",
+    "DL_META_CONTAINER_PREFIX",
     "DOWNLOADER_TMPFS_RUN",
     "DOWNLOADER_TMPFS_TMP",
     "FileJobStateStore",
     "HISTORY_DIRNAME",
     "LOCK_FILENAME",
     "MAX_STATE_FILE_BYTES",
+    "NETGUARD_CONTAINER_PREFIX",
     "NETGUARD_CPUS",
     "NETGUARD_DNS_SERVERS",
     "NETGUARD_MEMORY",
@@ -99,6 +110,7 @@ __all__ = [
     "NullProgressReporter",
     "PAUSE_FLAG_FILENAME",
     "PodmanAria2Adapter",
+    "PodmanContainerController",
     "PodmanNetguardAdapter",
     "REQUIRED_EGRESS_CIDRS",
     "REQUIRED_READY_CIDRS",
@@ -114,6 +126,7 @@ __all__ = [
     "AgentSandboxCliAdapter",
     "build_aria2_download_argv",
     "build_aria2_metadata_argv",
+    "build_aria2_resume_argv",
     "build_downloader_rm_argv",
     "build_ffprobe_argv",
     "build_image_argv",
@@ -131,5 +144,6 @@ __all__ = [
     "probe_mkv_file",
     "run_audit_mode",
     "run_remux_mode",
+    "run_stage1b_observed",
     "verify_netguard_rules_output",
 ]
