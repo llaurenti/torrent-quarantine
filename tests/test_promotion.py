@@ -283,13 +283,22 @@ class TestHostHygieneS11(unittest.TestCase):
             policy = PolicyConfig()
 
             expected_body = (
-                '[network]\nmode = "none"\n\n'
-                "[env]\nallow_vars = []\nmask_env_files = true\n\n"
+                "schema_version = 1\n\n"
                 "[runtime]\n"
                 'workload_image = "torrent-quarantine-verifier:v0.1"\n'
+                'proxy_image = "agent-sandbox-proxy:v0.1"\n\n'
+                "[resources]\n"
                 'memory = "2g"\n'
-                'cpus = "2"\n'
-                "pids_limit = 256\n"
+                "cpus = 2.0\n"
+                "pids_limit = 256\n\n"
+                "[network]\n"
+                'mode = "none"\n'
+                "allow_domains = []\n"
+                "allow_http_port_80 = false\n\n"
+                "[env]\n"
+                "allow_vars = []\n\n"
+                "[secrets]\n"
+                "mask_env_files = true\n"
             )
             self.assertEqual(render_sandbox_policy_toml(policy), expected_body)
 
@@ -298,11 +307,13 @@ class TestHostHygieneS11(unittest.TestCase):
             self.assertEqual(written, policy_path)
             self.assertEqual(policy_path.read_text(encoding="utf-8"), expected_body)
             parsed = tomllib.loads(policy_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["schema_version"], 1)
             self.assertEqual(parsed["network"]["mode"], "none")
             self.assertEqual(parsed["env"]["allow_vars"], [])
-            self.assertIs(parsed["env"]["mask_env_files"], True)
+            self.assertIs(parsed["secrets"]["mask_env_files"], True)
             self.assertEqual(parsed["runtime"]["workload_image"], "torrent-quarantine-verifier:v0.1")
-            self.assertEqual(parsed["runtime"]["pids_limit"], 256)
+            self.assertEqual(parsed["resources"]["cpus"], 2.0)
+            self.assertEqual(parsed["resources"]["pids_limit"], 256)
 
             st = os.lstat(policy_path)
             self.assertTrue(stat.S_ISREG(st.st_mode))

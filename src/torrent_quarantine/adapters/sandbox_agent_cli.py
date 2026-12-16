@@ -119,7 +119,6 @@ def discover_sandbox_binary(
 
 def build_sandbox_up_argv(
     binary: str,
-    sandbox_name: str,
     stage_dir: Path,
     policy_toml: Path,
     state_dir: Path,
@@ -128,9 +127,7 @@ def build_sandbox_up_argv(
     return [
         binary,
         "up",
-        "--name",
-        sandbox_name,
-        "--workspace",
+        "-C",
         str(stage_dir),
         "--policy",
         str(policy_toml),
@@ -138,23 +135,26 @@ def build_sandbox_up_argv(
         str(state_dir),
         "--net",
         "none",
+        "--json",
     ]
 
 
 def build_sandbox_exec_argv(
     binary: str,
-    sandbox_name: str,
-    state_dir: Path,
+    stage_dir: Path,
+    timeout_seconds: int,
     args: Sequence[str],
 ) -> list[str]:
     """Build the golden ``agent-sandbox exec`` argv targeting ``/opt/tq/verifier_entrypoint.py``."""
     return [
         binary,
         "exec",
-        "--name",
-        sandbox_name,
-        "--state-dir",
-        str(state_dir),
+        "-C",
+        str(stage_dir),
+        "--timeout",
+        str(max(1, int(timeout_seconds))),
+        "--workdir",
+        "/workspace",
         "--",
         VERIFIER_PYTHON_BIN,
         VERIFIER_ENTRYPOINT_PATH,
@@ -164,17 +164,18 @@ def build_sandbox_exec_argv(
 
 def build_sandbox_down_argv(
     binary: str,
-    sandbox_name: str,
+    stage_dir: Path,
     state_dir: Path,
 ) -> list[str]:
     """Build the golden ``agent-sandbox down`` argv."""
     return [
         binary,
         "down",
-        "--name",
-        sandbox_name,
+        "-C",
+        str(stage_dir),
         "--state-dir",
         str(state_dir),
+        "--json",
     ]
 
 
@@ -254,12 +255,11 @@ class AgentSandboxCliAdapter:
         binary = self.resolve_binary()
         state_dir.mkdir(parents=True, exist_ok=True)
 
-        up_argv = build_sandbox_up_argv(binary, sandbox_name, stage_dir, policy_toml, state_dir)
-        exec_argv = build_sandbox_exec_argv(binary, sandbox_name, state_dir, args)
-        down_argv = build_sandbox_down_argv(binary, sandbox_name, state_dir)
-
         effective_timeout = max(1.0, float(timeout_s))
         up_timeout = min(_UP_MAX_TIMEOUT_SECONDS, effective_timeout)
+        up_argv = build_sandbox_up_argv(binary, stage_dir, policy_toml, state_dir)
+        exec_argv = build_sandbox_exec_argv(binary, stage_dir, int(effective_timeout), args)
+        down_argv = build_sandbox_down_argv(binary, stage_dir, state_dir)
         primary_ok = False
         try:
             try:

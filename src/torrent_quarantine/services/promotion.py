@@ -211,13 +211,32 @@ def render_sandbox_policy_toml(policy: PolicyConfig) -> str:
     """Render the exact host-trusted ``policy.toml`` for offline Stage 2 ``agent-sandbox``."""
     image = _validate_toml_scalar(policy.verifier_image, "verifier_image")
     memory = _validate_toml_scalar(policy.verifier_memory, "verifier_memory")
-    cpus = _validate_toml_scalar(policy.verifier_cpus, "verifier_cpus")
+    cpus_raw = _validate_toml_scalar(policy.verifier_cpus, "verifier_cpus")
+    try:
+        cpus_val = float(cpus_raw)
+    except ValueError as exc:
+        raise SandboxError(f"verifier_cpus must be a positive number: {cpus_raw!r}", code="sandbox_policy_invalid") from exc
+    if not (0.0 < cpus_val <= 64.0):
+        raise SandboxError("verifier_cpus out of range (0.0, 64.0]", code="sandbox_policy_invalid")
     if not isinstance(policy.verifier_pids_limit, int) or policy.verifier_pids_limit <= 0:
         raise SandboxError("verifier_pids_limit must be a positive integer", code="sandbox_policy_invalid")
     body = (
-        '[network]\nmode = "none"\n\n'
-        "[env]\nallow_vars = []\nmask_env_files = true\n\n"
-        f'[runtime]\nworkload_image = "{image}"\nmemory = "{memory}"\ncpus = "{cpus}"\npids_limit = {policy.verifier_pids_limit}\n'
+        "schema_version = 1\n\n"
+        "[runtime]\n"
+        f'workload_image = "{image}"\n'
+        'proxy_image = "agent-sandbox-proxy:v0.1"\n\n'
+        "[resources]\n"
+        f'memory = "{memory}"\n'
+        f"cpus = {cpus_val}\n"
+        f"pids_limit = {policy.verifier_pids_limit}\n\n"
+        "[network]\n"
+        'mode = "none"\n'
+        "allow_domains = []\n"
+        "allow_http_port_80 = false\n\n"
+        "[env]\n"
+        "allow_vars = []\n\n"
+        "[secrets]\n"
+        "mask_env_files = true\n"
     )
     tomllib.loads(body)
     return body
