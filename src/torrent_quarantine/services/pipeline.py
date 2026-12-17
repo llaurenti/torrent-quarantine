@@ -6,7 +6,7 @@ import json
 import math
 import os
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,12 +17,7 @@ from torrent_quarantine.ports.runtime import DownloaderRuntimePort, NetworkPlane
 from torrent_quarantine.ports.state import JobStateStorePort, ProgressReporterPort
 from torrent_quarantine.ports.system import ClockPort, IdGeneratorPort
 from torrent_quarantine.services import promotion as promo
-from torrent_quarantine.services.job_lifecycle import (
-    JobTracker,
-    defer_interrupt_signals,
-    lifecycle_scope,
-    run_stage1b_download,
-)
+from torrent_quarantine.services.job_lifecycle import JobTracker, create_exclusive_output_dir, defer_interrupt_signals, ensure_target_dir_available, lifecycle_scope, resolve_target_output_dir, run_stage1b_download
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -300,7 +295,15 @@ def _run_stage2_and_promote(
     if tracker is not None:
         tracker.start_promoting(len(promotion_items))
     with defer_interrupt_signals():
-        promotion_result = promo.promote_files_atomically(promotion_items, output_dir, job_id, report)
+        create_exclusive_output_dir(output_dir)
+        try:
+            promotion_result = promo.promote_files_atomically(promotion_items, output_dir, job_id, report)
+        except BaseException:
+            try:
+                os.rmdir(output_dir)
+            except OSError:
+                pass  # allow-silent-except: best-effort cleanup of empty exclusive dir on promotion failure
+            raise
     if tracker is not None:
         tracker.record_completed(promotion_result.report_path, promotion_result.promoted_paths)
     return PipelineResult(job_id=job_id, mode=mode, report=report, promotion=promotion_result, preflight=preflight)
@@ -355,14 +358,16 @@ def fetch_magnet(
     downloader: DownloaderRuntimePort, sandbox: SandboxVerifierPort, clock: ClockPort,
     id_generator: IdGeneratorPort, policy: domain.PolicyConfig | None = None,
     state_store: JobStateStorePort | None = None, progress_reporter: ProgressReporterPort | None = None,
+    output_name: str | None = None, confirm_preflight: Callable[[domain.PreflightDecision, Path], bool] | None = None,
 ) -> PipelineResult:
     """Execute the full two-stage quarantined magnet download, CDR, audit, and promotion pipeline."""
     cfg = policy if policy is not None else domain.PolicyConfig()
     parsed_magnet = domain.parse_magnet(magnet_uri)
+    explicit_target = resolve_target_output_dir(output_dir, output_name, strict=True) if output_name is not None else None
     job_id = id_generator.new_job_id()
     job_dir = _create_job_dir(work_root, job_id)
     tracker = JobTracker(
-        job_id=job_id, mode="fetch", output_dir=output_dir, policy=cfg, clock=clock,
+        job_id=job_id, mode="fetch", output_dir=explicit_target or output_dir, policy=cfg, clock=clock,
         state_store=state_store, progress_reporter=progress_reporter,
         btih=parsed_magnet.infohash_hex, title=parsed_magnet.display_name,
     )
@@ -371,30 +376,42 @@ def fetch_magnet(
         for subdir in (meta_dir, meta_clean_dir, dl_dir):
             subdir.mkdir(mode=0o755)
         tracker.start_fetching_metadata(btih=parsed_magnet.infohash_hex, title=parsed_magnet.display_name)
-        netguard = network_plane.start_netguard(job_id, cfg)
+        netguard_1a = network_plane.start_netguard(job_id, cfg)
+        try:
+            network_plane.verify_netguard_ready(netguard_1a, float(cfg.metadata_timeout_seconds))
+            downloader.fetch_metadata(job_id, parsed_magnet.canonical_uri, meta_dir, netguard_1a, cfg)
+        finally:
+            network_plane.stop_netguard(netguard_1a)
+        torrent_path = _require_single_regular_torrent(meta_dir)
+        raw_torrent = _read_regular_bytes(
+            torrent_path, max_bytes=cfg.max_torrent_bytes, error_cls=domain.BencodeError, empty_code="bencode_empty", too_large_code="bencode_size_exceeded"
+        )
+        parsed_torrent = domain.parse_torrent_bytes(
+            raw_torrent, max_bytes=cfg.max_torrent_bytes, max_depth=cfg.max_bencode_depth, max_items=cfg.max_bencode_items
+        )
+        preflight = domain.evaluate_preflight(parsed_torrent, cfg, expected_infohash_hex=parsed_magnet.infohash_hex)
+        if explicit_target is not None:
+            ensure_target_dir_available(explicit_target)
+            target_output_dir = explicit_target
+        else:
+            target_output_dir = resolve_target_output_dir(output_dir, preflight.torrent_name, strip_media_ext=True, strict=False)
+        tracker.record_preflight(preflight, output_dir=target_output_dir)
+        if confirm_preflight is not None and not confirm_preflight(preflight, target_output_dir):
+            raise domain.JobControlError("download aborted by user after preflight review", code="preflight_declined", details={"job_id": job_id, "infohash_hex": preflight.infohash_hex})
+        trackers = domain.collect_torrent_trackers(parsed_magnet.trackers, parsed_torrent)
+        minimal_bytes = domain.build_minimal_torrent(
+            parsed_torrent.raw_info_bytes, announce_list=trackers,
+            max_bytes=cfg.max_torrent_bytes, max_depth=cfg.max_bencode_depth, max_items=cfg.max_bencode_items,
+        )
+        minimal_torrent = meta_clean_dir / "job.torrent"
+        _write_regular_bytes(minimal_torrent, minimal_bytes, mode=0o444)
+        netguard_1b = network_plane.start_netguard(job_id, cfg)
         netguard_stopped = False
         try:
-            network_plane.verify_netguard_ready(netguard, float(cfg.metadata_timeout_seconds))
-            downloader.fetch_metadata(job_id, parsed_magnet.canonical_uri, meta_dir, netguard, cfg)
-            torrent_path = _require_single_regular_torrent(meta_dir)
-            raw_torrent = _read_regular_bytes(
-                torrent_path, max_bytes=cfg.max_torrent_bytes, error_cls=domain.BencodeError, empty_code="bencode_empty", too_large_code="bencode_size_exceeded"
-            )
-            parsed_torrent = domain.parse_torrent_bytes(
-                raw_torrent, max_bytes=cfg.max_torrent_bytes, max_depth=cfg.max_bencode_depth, max_items=cfg.max_bencode_items
-            )
-            preflight = domain.evaluate_preflight(parsed_torrent, cfg, expected_infohash_hex=parsed_magnet.infohash_hex)
-            tracker.record_preflight(preflight)
-            trackers = domain.collect_torrent_trackers(parsed_magnet.trackers, parsed_torrent)
-            minimal_bytes = domain.build_minimal_torrent(
-                parsed_torrent.raw_info_bytes, announce_list=trackers,
-                max_bytes=cfg.max_torrent_bytes, max_depth=cfg.max_bencode_depth, max_items=cfg.max_bencode_items,
-            )
-            minimal_torrent = meta_clean_dir / "job.torrent"
-            _write_regular_bytes(minimal_torrent, minimal_bytes, mode=0o444)
+            network_plane.verify_netguard_ready(netguard_1b, float(cfg.metadata_timeout_seconds))
             try:
                 run_stage1b_download(
-                    job_id=job_id, downloader=downloader, network_plane=network_plane, netguard=netguard,
+                    job_id=job_id, downloader=downloader, network_plane=network_plane, netguard=netguard_1b,
                     minimal_torrent=minimal_torrent, selected_indices=preflight.selected_indices,
                     dl_dir=dl_dir, policy=cfg, expected_total_bytes=preflight.selected_total_bytes, tracker=tracker,
                 )
@@ -403,10 +420,9 @@ def fetch_magnet(
                 raise
         finally:
             if not netguard_stopped:
-                network_plane.stop_netguard(netguard)
-
+                network_plane.stop_netguard(netguard_1b)
         return isolate_and_promote_fetched_files(
-            job_id=job_id, job_dir=job_dir, dl_dir=dl_dir, output_dir=output_dir,
+            job_id=job_id, job_dir=job_dir, dl_dir=dl_dir, output_dir=target_output_dir,
             preflight=preflight, sandbox=sandbox, clock=clock, policy=cfg, tracker=tracker,
         )
 
@@ -449,21 +465,23 @@ def verify_local(
     input_path: Path, output_dir: Path, *, work_root: Path, sandbox: SandboxVerifierPort,
     clock: ClockPort, id_generator: IdGeneratorPort, policy: domain.PolicyConfig | None = None,
     state_store: JobStateStorePort | None = None, progress_reporter: ProgressReporterPort | None = None,
+    output_name: str | None = None,
 ) -> PipelineResult:
     """Copy local untrusted .mkv/.srt files without mutation, run CDR + audit, and promote atomically."""
     cfg = policy if policy is not None else domain.PolicyConfig()
     collected = _collect_local_inputs(input_path, cfg)
+    is_reg = stat.S_ISREG(os.lstat(input_path).st_mode)
+    target_output_dir = resolve_target_output_dir(output_dir, output_name, strict=True) if output_name is not None else resolve_target_output_dir(output_dir, input_path.name, strip_media_ext=is_reg, strict=False)
     promoted_names = domain.disambiguate_flat_filenames([rel_name for _, rel_name, _ in collected])
     job_id = id_generator.new_job_id()
     job_dir = _create_job_dir(work_root, job_id)
     tracker = JobTracker(
-        job_id=job_id, mode="verify-local", output_dir=output_dir, policy=cfg, clock=clock,
+        job_id=job_id, mode="verify-local", output_dir=target_output_dir, policy=cfg, clock=clock,
         state_store=state_store, progress_reporter=progress_reporter, title=input_path.name,
     )
     with lifecycle_scope(tracker, job_dir, keep_on_fail=cfg.keep_quarantine_on_fail):
         stage2a_raw_dir, srt_raw_dir = job_dir / "stage2a" / "raw", job_dir / "srt-raw"
-        mkv_names: list[str] = []
-        srt_items: list[tuple[str, Path]] = []
+        mkv_names, srt_items = [], []
         for (kind, _, src_path), promoted_name in zip(collected, promoted_names, strict=True):
             if kind == "mkv":
                 _copy_regular_file(src_path, stage2a_raw_dir / promoted_name, mode=0o444)
@@ -472,8 +490,7 @@ def verify_local(
                 dst = srt_raw_dir / promoted_name
                 _copy_regular_file(src_path, dst, mode=0o600)
                 srt_items.append((promoted_name, dst))
-
         return _run_stage2_and_promote(
-            job_id=job_id, mode="verify-local", job_dir=job_dir, output_dir=output_dir,
+            job_id=job_id, mode="verify-local", job_dir=job_dir, output_dir=target_output_dir,
             mkv_names=mkv_names, srt_items=srt_items, sandbox=sandbox, clock=clock, policy=cfg, preflight=None, tracker=tracker,
         )

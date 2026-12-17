@@ -285,8 +285,8 @@ class JobLifecycleTests(unittest.TestCase):
 
             self.assertEqual(ctx.exception.code, "job_paused")
             self.assertEqual(ctx.exception.details, {"job_id": "tq-pause01", "resumable": True})
-            self.assertEqual(net.stop_count, 1)
-            self.assertEqual(sigint_during_stop, [signal.SIG_IGN])
+            self.assertEqual(net.stop_count, 2)
+            self.assertEqual(sigint_during_stop, [original_sigint, signal.SIG_IGN])
             self.assertIs(signal.getsignal(signal.SIGINT), original_sigint)
 
             job_dir = work_root / "tq-pause01"
@@ -1083,6 +1083,14 @@ class JobControlResumeTests(unittest.TestCase):
             with self.assertRaises(PathSecurityError) as ctx_out:
                 _run_resume("tq-symout01")
             self.assertEqual(ctx_out.exception.code, "path_symlink_forbidden")
+
+            # 7. Existing target output subfolder fails closed before launching containers
+            existing_target = root / "out" / "ExistingSubfolder"
+            existing_target.mkdir(parents=True)
+            _seed_resumable_job(store, "tq-existout01", existing_target)
+            with self.assertRaises(PromotionError) as ctx_exist:
+                _run_resume("tq-existout01")
+            self.assertEqual(ctx_exist.exception.code, "promotion_target_exists")
 
             # Zero containers were ever started across all rejected resume attempts
             self.assertEqual(net_events, [])

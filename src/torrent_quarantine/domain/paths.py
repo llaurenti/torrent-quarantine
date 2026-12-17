@@ -243,3 +243,31 @@ def disambiguate_flat_filenames(
                 break
             counter += 1
     return tuple(results)
+
+
+def sanitize_output_dirname(
+    name: str,
+    *,
+    strip_media_ext: bool = False,
+    strict: bool = False,
+    max_length: int = MAX_PROMOTED_FILENAME_LENGTH,
+) -> str:
+    """Sanitize a release/input/custom name into a safe single-segment output directory name."""
+    if max_length < 4:
+        raise PathSecurityError("max_length must be at least 4", code="path_invalid_limit")
+    if not isinstance(name, str) or not name.strip():
+        raise PathSecurityError("output folder name must not be empty", code="path_invalid_output_name")
+    raw = validate_path_segment(name.strip(), max_length=max_length if strict else max(max_length, MAX_SEGMENT_LENGTH))
+    if strip_media_ext and extract_extension(raw) in {".mkv", ".srt"}:
+        stem = raw.rsplit(".", 1)[0]
+        if stem:
+            raw = stem
+    cleaned = _NON_SAFE_ASCII_RE.sub("_", raw)
+    cleaned = _MULTI_UNDERSCORE_RE.sub("_", cleaned).lstrip(".-_").rstrip("_")
+    if len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].rstrip("_")
+    if not cleaned:
+        if strict:
+            raise PathSecurityError("output folder name has no valid characters", code="path_invalid_output_name")
+        return "release"
+    return cleaned

@@ -314,8 +314,8 @@ class TestCliSubcommandsS20(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["command"], "verify-local")
-            self.assertTrue((out_dir / "movie.mkv").is_file())
-            self.assertTrue((out_dir / "movie.srt").is_file())
+            self.assertTrue((out_dir / "src" / "movie.mkv").is_file())
+            self.assertTrue((out_dir / "src" / "movie.srt").is_file())
 
             out2, err2 = io.StringIO(), io.StringIO()
             rc2 = cli.main(
@@ -336,7 +336,7 @@ class TestCliSubcommandsS20(unittest.TestCase):
 
             out, err = io.StringIO(), io.StringIO()
             rc = cli.main(
-                ["fetch", magnet, "--output-dir", str(out_dir), "--work-root", str(work_root), "--json"],
+                ["fetch", magnet, "--output-dir", str(out_dir), "--work-root", str(work_root), "--yes", "--json"],
                 network_plane=_FakeNetworkPlane(),
                 downloader=_FakeDownloader(torrent_bytes=torrent_bytes),
                 sandbox=_FakeSandbox(),
@@ -349,8 +349,8 @@ class TestCliSubcommandsS20(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["command"], "fetch")
-            self.assertTrue((out_dir / "movie.mkv").is_file())
-            self.assertTrue((out_dir / "movie.srt").is_file())
+            self.assertTrue((out_dir / "SampleRelease" / "movie.mkv").is_file())
+            self.assertTrue((out_dir / "SampleRelease" / "movie.srt").is_file())
 
             out2, err2 = io.StringIO(), io.StringIO()
             rc2 = cli.main(

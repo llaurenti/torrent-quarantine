@@ -19,7 +19,12 @@ from torrent_quarantine.ports.runtime import (
 from torrent_quarantine.ports.state import JobStateStorePort, ProgressReporterPort
 from torrent_quarantine.ports.system import ClockPort
 from torrent_quarantine.services import promotion as promo
-from torrent_quarantine.services.job_lifecycle import JobTracker, lifecycle_scope, run_stage1b_download
+from torrent_quarantine.services.job_lifecycle import (
+    JobTracker,
+    ensure_target_dir_available,
+    lifecycle_scope,
+    run_stage1b_download,
+)
 from torrent_quarantine.services.pipeline import PipelineResult, isolate_and_promote_fetched_files
 
 DEFAULT_HISTORY_LIMIT = 20
@@ -137,16 +142,7 @@ def _validate_output_dir(raw_output_dir: str) -> Path:
     if not raw_output_dir or "\x00" in raw_output_dir:
         raise domain.PathSecurityError("invalid output_dir in job state", code="invalid_output_dir")
     output_dir = Path(raw_output_dir)
-    try:
-        st = os.lstat(output_dir)
-    except FileNotFoundError:
-        return output_dir
-    except OSError as exc:
-        raise domain.PathSecurityError(f"unable to stat output_dir: {exc}", code="path_stat_failed") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise domain.PathSecurityError("output_dir symlink is forbidden", code="path_symlink_forbidden")
-    if not stat.S_ISDIR(st.st_mode):
-        raise domain.PathSecurityError("output_dir must be a directory", code="path_not_directory")
+    ensure_target_dir_available(output_dir)
     return output_dir
 
 

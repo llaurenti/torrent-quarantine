@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from torrent_quarantine.domain.job_state import JobStage, sanitize_terminal_text
+from torrent_quarantine.domain.models import PreflightDecision
 
 _UNIT_MULTIPLIERS: dict[str, int] = {
     "B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4, "PiB": 1024**5,
@@ -279,3 +280,32 @@ def format_progress_event(event: ProgressEvent) -> str:
     if event.message:
         parts.append(sanitize_terminal_text(event.message))
     return f"[failed]      {' '.join(parts)}"
+
+
+def format_preflight_summary(decision: PreflightDecision, *, target_output_dir: str | None = None) -> str:
+    """Render a sanitized human-readable Stage 1a preflight file list for confirmation."""
+    lines: list[str] = [
+        f"Torrent:  {sanitize_terminal_text(decision.torrent_name)}",
+        f"Infohash: {sanitize_terminal_text(decision.infohash_hex)}",
+    ]
+    if target_output_dir is not None:
+        lines.append(f"Output:   {sanitize_terminal_text(target_output_dir)}")
+    lines.append(
+        f"Selected ({len(decision.selected_files)} file(s), "
+        f"{decision.mkv_count} mkv, {decision.srt_count} srt, "
+        f"{format_bytes(decision.selected_total_bytes)}):"
+    )
+    for entry in decision.selected_files:
+        rel = sanitize_terminal_text(entry.rel_path)
+        promoted = sanitize_terminal_text(entry.promoted_name) if entry.promoted_name else None
+        rename = f" -> {promoted}" if promoted and promoted != rel else ""
+        lines.append(f"  [{entry.index}] ({entry.kind}, {format_bytes(entry.size_bytes)}) {rel}{rename}")
+    if decision.skipped_files:
+        lines.append(f"Skipped ({len(decision.skipped_files)} file(s)):")
+        for entry in decision.skipped_files:
+            lines.append(f"  [{entry.index}] ({entry.kind}, {format_bytes(entry.size_bytes)}) {sanitize_terminal_text(entry.rel_path)}")
+    if decision.suspicious_files:
+        lines.append(f"WARNING suspicious siblings ({len(decision.suspicious_files)}):")
+        for name in decision.suspicious_files:
+            lines.append(f"  ! {sanitize_terminal_text(name)}")
+    return "\n".join(lines) + "\n"

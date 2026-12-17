@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from torrent_quarantine import __version__
 from torrent_quarantine.adapters import (
     WorkerManifest,
     build_ffprobe_argv,
@@ -23,7 +24,12 @@ from torrent_quarantine.adapters import (
 )
 from torrent_quarantine.adapters import verifier_worker
 from torrent_quarantine.domain.errors import MediaVerificationError
-from torrent_quarantine.domain.media_policy import EBML_MAGIC
+from torrent_quarantine.domain.media_policy import (
+    EBML_MAGIC,
+    WATERMARK_VERIFIED_TAG,
+    WATERMARK_VERIFIED_VALUE,
+    WATERMARK_VERSION_TAG,
+)
 from torrent_quarantine.domain.models import PolicyConfig, ProcessResult, SCHEMA_VERSION
 from torrent_quarantine.services.pipeline import verify_local
 
@@ -103,8 +109,13 @@ class FakeMediaRunner:
         raise NotImplementedError("verifier_worker uses synchronous runner.run only")
 
 
-def _clean_probe_payload(*, duration: str = "120.0", include_muxer_tags: bool = False) -> dict[str, Any]:
-    fmt_tags = {"ENCODER": "Lavf61.7.100"} if include_muxer_tags else {}
+def _clean_probe_payload(
+    *, duration: str = "120.0", include_muxer_tags: bool = False, include_watermarks: bool = False
+) -> dict[str, Any]:
+    fmt_tags: dict[str, str] = {"ENCODER": "Lavf61.7.100"} if include_muxer_tags else {}
+    if include_watermarks:
+        fmt_tags[WATERMARK_VERIFIED_TAG] = WATERMARK_VERIFIED_VALUE
+        fmt_tags[WATERMARK_VERSION_TAG] = __version__
     stream_tags = {"DURATION": "00:02:00.000000000"} if include_muxer_tags else {}
     return {
         "format": {"format_name": "matroska,webm", "duration": duration, "tags": fmt_tags},
@@ -234,6 +245,8 @@ class TestVerifierWorkerRemuxS19(unittest.TestCase):
             self.assertIn("-map_metadata", remux_cmd)
             self.assertIn("-map_chapters", remux_cmd)
             self.assertIn("-c:v", remux_cmd)
+            self.assertIn(f"{WATERMARK_VERIFIED_TAG}={WATERMARK_VERIFIED_VALUE}", remux_cmd)
+            self.assertIn(f"{WATERMARK_VERSION_TAG}={__version__}", remux_cmd)
             self.assertEqual(remux_cmd[-1], str(ws / "staging" / "clean.mkv"))
 
             staged = ws / "staging" / "clean.mkv"
@@ -321,7 +334,7 @@ class TestVerifierWorkerAuditS19(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             mpath = _write_stage_workspace(ws, mode="audit", files=["clean.mkv"])
-            runner = FakeMediaRunner(default_ffprobe=_clean_probe_payload(include_muxer_tags=True))
+            runner = FakeMediaRunner(default_ffprobe=_clean_probe_payload(include_muxer_tags=True, include_watermarks=True))
             out, err = io.StringIO(), io.StringIO()
 
             rc = verifier_worker.main(["--mode", "audit", "--manifest", str(mpath)], runner=runner, stdout=out, stderr=err)
@@ -339,15 +352,43 @@ class TestVerifierWorkerAuditS19(unittest.TestCase):
             (
                 "unexpected_format_tag",
                 {
-                    **_clean_probe_payload(),
-                    "format": {"format_name": "matroska", "duration": "10.0", "tags": {"title": "Evil"}},
+                    **_clean_probe_payload(include_watermarks=True),
+                    "format": {
+                        "format_name": "matroska",
+                        "duration": "10.0",
+                        "tags": {
+                            WATERMARK_VERIFIED_TAG: WATERMARK_VERIFIED_VALUE,
+                            WATERMARK_VERSION_TAG: __version__,
+                            "title": "Evil",
+                        },
+                    },
                 },
                 "post_cdr_unexpected_format_tag",
             ),
             (
-                "attachment_present",
+                "missing_watermark",
+                _clean_probe_payload(include_muxer_tags=True, include_watermarks=False),
+                "post_cdr_missing_watermark",
+            ),
+            (
+                "invalid_watermark",
                 {
                     **_clean_probe_payload(),
+                    "format": {
+                        "format_name": "matroska",
+                        "duration": "10.0",
+                        "tags": {
+                            WATERMARK_VERIFIED_TAG: "0",
+                            WATERMARK_VERSION_TAG: __version__,
+                        },
+                    },
+                },
+                "post_cdr_invalid_watermark",
+            ),
+            (
+                "attachment_present",
+                {
+                    **_clean_probe_payload(include_watermarks=True),
                     "streams": [
                         {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720},
                         {"index": 1, "codec_type": "attachment", "codec_name": "ttf"},
@@ -358,7 +399,7 @@ class TestVerifierWorkerAuditS19(unittest.TestCase):
             (
                 "styled_ass_present",
                 {
-                    **_clean_probe_payload(),
+                    **_clean_probe_payload(include_watermarks=True),
                     "streams": [
                         {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720},
                         {"index": 1, "codec_type": "subtitle", "codec_name": "ass"},
@@ -368,7 +409,7 @@ class TestVerifierWorkerAuditS19(unittest.TestCase):
             ),
             (
                 "chapters_present",
-                {**_clean_probe_payload(), "chapters": [{"id": 1}]},
+                {**_clean_probe_payload(include_watermarks=True), "chapters": [{"id": 1}]},
                 "post_cdr_chapters_present",
             ),
         ]
@@ -413,7 +454,11 @@ class TestPipelineWireCompatibilityAndFixtureHelper(unittest.TestCase):
                 translated = [str(stage_dir / "manifest.json") if a == "/workspace/manifest.json" else str(a) for a in args]
                 mode = translated[translated.index("--mode") + 1]
                 self.modes_seen.append(mode)
-                probe = _weaponized_probe_payload() if mode == "remux" else _clean_probe_payload(include_muxer_tags=True)
+                probe = (
+                    _weaponized_probe_payload()
+                    if mode == "remux"
+                    else _clean_probe_payload(include_muxer_tags=True, include_watermarks=True)
+                )
                 runner = FakeMediaRunner(default_ffprobe=probe)
                 out, err = io.StringIO(), io.StringIO()
                 rc = verifier_worker.main(translated, runner=runner, stdout=out, stderr=err)
@@ -433,7 +478,7 @@ class TestPipelineWireCompatibilityAndFixtureHelper(unittest.TestCase):
             )
             self.assertEqual(bridge.modes_seen, ["remux", "audit"])
             self.assertEqual(len(res.promotion.promoted_paths), 1)
-            self.assertTrue((out_dir / "input.mkv").is_file())
+            self.assertTrue((out_dir / "input" / "input.mkv").is_file())
             self.assertEqual(res.report.files[0].converted_subtitles, ("stream:2:ass->srt",))
             self.assertEqual(res.report.files[0].decode_probes, (0.0, 60.0, 115.0))
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import stat
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -71,6 +72,51 @@ def defer_interrupt_signals() -> Iterator[None]:
             signal.signal(sig, prev)
         if received and not exc_raised:
             signal.raise_signal(received[0])
+
+
+def ensure_target_dir_available(target_dir: Path) -> None:
+    """Fail closed if target_dir or its parent is a symlink or target_dir already exists."""
+    parent = target_dir.parent
+    if os.path.lexists(parent):
+        pst = os.lstat(parent)
+        if stat.S_ISLNK(pst.st_mode):
+            raise domain.PathSecurityError("output_dir parent symlink is forbidden", code="path_symlink_forbidden")
+        if not stat.S_ISDIR(pst.st_mode):
+            raise domain.PathSecurityError("output_dir parent must be a directory", code="path_not_directory")
+    if os.path.lexists(target_dir):
+        tst = os.lstat(target_dir)
+        if stat.S_ISLNK(tst.st_mode):
+            raise domain.PathSecurityError("output_dir symlink is forbidden", code="path_symlink_forbidden")
+        raise domain.PromotionError(
+            f"refusing to overwrite existing output directory: {target_dir.name}",
+            code="promotion_target_exists",
+            details={"output_dir": str(target_dir)},
+        )
+
+
+def resolve_target_output_dir(
+    base_output_dir: Path, raw_name: str, *, strip_media_ext: bool = False, strict: bool = False
+) -> Path:
+    """Resolve and pre-check dedicated per-run subfolder inside base_output_dir."""
+    folder = domain.sanitize_output_dirname(raw_name, strip_media_ext=strip_media_ext, strict=strict)
+    target = base_output_dir / folder
+    ensure_target_dir_available(target)
+    return target
+
+
+def create_exclusive_output_dir(target_dir: Path) -> None:
+    """Atomically create dedicated per-run output directory, failing closed if it exists."""
+    ensure_target_dir_available(target_dir)
+    if not os.path.lexists(target_dir.parent):
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(target_dir, 0o755)
+    except FileExistsError as exc:
+        raise domain.PromotionError(
+            f"refusing to overwrite existing output directory: {target_dir.name}",
+            code="promotion_target_exists",
+            details={"output_dir": str(target_dir)},
+        ) from exc
 
 
 def _clean_text(value: str | None) -> str | None:
@@ -173,11 +219,18 @@ class JobTracker:
         self._emit(ProgressEvent(stage=JobStage.FETCHING_METADATA, job_id=self._job_id))
         return state
 
-    def record_preflight(self, preflight: domain.PreflightDecision) -> JobState:
-        state = self._transition(
-            JobStage.PREFLIGHT, btih=preflight.infohash_hex, title=_clean_text(preflight.torrent_name),
-            total_bytes=preflight.selected_total_bytes, resumable=False, pid=os.getpid(),
-        )
+    def record_preflight(self, preflight: domain.PreflightDecision, *, output_dir: Path | None = None) -> JobState:
+        changes: dict[str, Any] = {
+            "btih": preflight.infohash_hex,
+            "title": _clean_text(preflight.torrent_name),
+            "total_bytes": preflight.selected_total_bytes,
+            "resumable": False,
+            "pid": os.getpid(),
+        }
+        if output_dir is not None:
+            self._output_dir = output_dir
+            changes["output_dir"] = str(output_dir)
+        state = self._transition(JobStage.PREFLIGHT, **changes)
         self._emit(ProgressEvent(stage=JobStage.PREFLIGHT, job_id=self._job_id, mkv_count=preflight.mkv_count, srt_count=preflight.srt_count, total_bytes=preflight.selected_total_bytes))
         return state
 

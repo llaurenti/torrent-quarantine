@@ -277,7 +277,7 @@ def _probe_q4_weaponized_cdr(
         timeout_s=timeout_s,
     )
     res = pipeline.verify_local(weaponized_mkv, q4_out, work_root=q4_work, sandbox=sandbox, clock=clock, id_generator=id_generator, policy=policy)
-    promoted_mkv = q4_out / "weaponized.mkv"
+    promoted_mkv = res.promotion.promoted_paths[0]
     promo.lstat_regular_file(promoted_mkv)
     if not res.report.files:
         raise domain.MediaVerificationError("Q4 report missing MKV entry", code="q4_report_missing")

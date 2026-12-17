@@ -6,6 +6,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from torrent_quarantine import __version__
 from torrent_quarantine.domain.errors import MediaVerificationError
 from torrent_quarantine.domain.models import (
     DEFAULT_MAX_DURATION_SECONDS,
@@ -19,18 +20,24 @@ from torrent_quarantine.domain.models import (
 
 EBML_MAGIC: bytes = b"\x1a\x45\xdf\xa3"
 
-ALLOWED_VIDEO_CODECS: frozenset[str] = frozenset(
-    {"h264", "hevc", "av1", "vp9", "mpeg4", "mpeg2video", "vc1"}
-)
-ALLOWED_AUDIO_CODECS: frozenset[str] = frozenset(
-    {"aac", "ac3", "eac3", "opus", "flac", "dts", "mp3", "vorbis", "truehd"}
-)
+ALLOWED_VIDEO_CODECS: frozenset[str] = frozenset({"h264", "hevc", "av1", "vp9", "mpeg4", "mpeg2video", "vc1"})
+ALLOWED_AUDIO_CODECS: frozenset[str] = frozenset({"aac", "ac3", "eac3", "opus", "flac", "dts", "mp3", "vorbis", "truehd"})
 ALLOWED_AUDIO_CODEC_PREFIXES: tuple[str, ...] = ("pcm_",)
 
 COPY_SUBTITLE_CODECS: frozenset[str] = frozenset({"subrip", "webvtt"})
 CONVERT_SUBTITLE_CODECS: frozenset[str] = frozenset({"ass", "ssa"})
 BITMAP_SUBTITLE_CODECS: frozenset[str] = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle"})
 ALLOWED_MUXER_TAGS: frozenset[str] = frozenset({"encoder", "duration"})
+WATERMARK_VERIFIED_TAG: str = "TORRENT_QUARANTINE_VERIFIED"
+WATERMARK_VERIFIED_VALUE: str = "1"
+WATERMARK_VERSION_TAG: str = "TORRENT_QUARANTINE_VERSION"
+
+
+def _resolve_watermark_version(watermark_version: str | None) -> str:
+    ver = __version__ if watermark_version is None else watermark_version
+    if not isinstance(ver, str) or not ver.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in ver):
+        raise MediaVerificationError("invalid watermark version", code="mkv_invalid_watermark_version", details={"version": repr(ver)})
+    return ver.strip()
 
 
 def has_ebml_magic(header: bytes) -> bool:
@@ -38,18 +45,11 @@ def has_ebml_magic(header: bytes) -> bool:
     return isinstance(header, bytes) and len(header) >= 4 and header[:4] == EBML_MAGIC
 
 
-def validate_ebml_header(
-    header: bytes,
-    *,
-    size_bytes: int | None = None,
-    max_file_bytes: int | None = None,
-) -> None:
+def validate_ebml_header(header: bytes, *, size_bytes: int | None = None, max_file_bytes: int | None = None) -> None:
     """Validate MKV size bounds (if provided) and leading EBML magic bytes."""
     if size_bytes is not None:
         if isinstance(size_bytes, bool) or size_bytes <= 0:
-            raise MediaVerificationError(
-                "MKV file must be non-empty", code="mkv_empty_file", details={"size_bytes": size_bytes}
-            )
+            raise MediaVerificationError("MKV file must be non-empty", code="mkv_empty_file", details={"size_bytes": size_bytes})
         if max_file_bytes is not None and size_bytes > max_file_bytes:
             raise MediaVerificationError(
                 f"MKV size {size_bytes} exceeds max_file_bytes {max_file_bytes}",
@@ -233,14 +233,7 @@ def _validate_video_stream(stream: StreamInfo, *, max_width: int, max_height: in
             code=f"{code_prefix}_disallowed_video_codec",
             details={"stream_index": stream.index, "codec_name": stream.codec_name},
         )
-    if (
-        stream.width is None
-        or stream.height is None
-        or stream.width <= 0
-        or stream.height <= 0
-        or stream.width > max_width
-        or stream.height > max_height
-    ):
+    if stream.width is None or stream.height is None or stream.width <= 0 or stream.height <= 0 or stream.width > max_width or stream.height > max_height:
         raise MediaVerificationError(
             f"video stream {stream.index} resolution {stream.width}x{stream.height} outside 1..{max_width}x1..{max_height}",
             code=f"{code_prefix}_invalid_resolution",
@@ -257,11 +250,7 @@ def validate_pre_cdr_probe(
     max_height: int = DEFAULT_MAX_HEIGHT,
 ) -> None:
     """Validate pre-CDR ffprobe result against Matroska, bounds, and codec allowlists."""
-    max_dur = (
-        max_duration_seconds
-        if max_duration_seconds is not None
-        else (policy.max_duration_seconds if policy is not None else DEFAULT_MAX_DURATION_SECONDS)
-    )
+    max_dur = max_duration_seconds if max_duration_seconds is not None else (policy.max_duration_seconds if policy is not None else DEFAULT_MAX_DURATION_SECONDS)
     _validate_format_and_duration(probe, max_duration_seconds=max_dur, code_prefix="mkv")
     real_video_count = 0
     for stream in probe.streams:
@@ -313,14 +302,12 @@ def plan_mkv_cdr(
     output_name: str,
     policy: PolicyConfig | None = None,
     allow_bitmap_subs: bool | None = None,
+    watermark_version: str | None = None,
 ) -> MkvCdrPlan:
     """Build an explicit positive-map lossless MKV CDR remux plan and smoke-test schedule."""
     validate_pre_cdr_probe(probe, policy=policy)
-    allow_bitmap = (
-        allow_bitmap_subs
-        if allow_bitmap_subs is not None
-        else (policy.allow_bitmap_subs if policy is not None else False)
-    )
+    ver = _resolve_watermark_version(watermark_version)
+    allow_bitmap = allow_bitmap_subs if allow_bitmap_subs is not None else (policy.allow_bitmap_subs if policy is not None else False)
 
     primary_video_index: int | None = None
     map_args: list[str] = []
@@ -373,6 +360,8 @@ def plan_mkv_cdr(
         "ffmpeg", "-v", "error", "-nostdin", "-y", "-i", input_name,
         *map_args,
         "-map_metadata", "-1", "-map_metadata:s", "-1", "-map_chapters", "-1",
+        "-metadata", f"{WATERMARK_VERIFIED_TAG}={WATERMARK_VERIFIED_VALUE}",
+        "-metadata", f"{WATERMARK_VERSION_TAG}={ver}",
         "-c:v", "copy", "-c:a", "copy",
         *sub_codec_args,
         "-xerror", "-f", "matroska", output_name,
@@ -397,18 +386,12 @@ def verify_post_cdr_probe(
     max_duration_seconds: int | None = None,
     max_width: int = DEFAULT_MAX_WIDTH,
     max_height: int = DEFAULT_MAX_HEIGHT,
+    watermark_version: str | None = None,
 ) -> None:
     """Strictly certify Stage 2b post-CDR ffprobe output against all structural invariants."""
-    max_dur = (
-        max_duration_seconds
-        if max_duration_seconds is not None
-        else (policy.max_duration_seconds if policy is not None else DEFAULT_MAX_DURATION_SECONDS)
-    )
-    allow_bitmap = (
-        allow_bitmap_subs
-        if allow_bitmap_subs is not None
-        else (policy.allow_bitmap_subs if policy is not None else False)
-    )
+    ver = _resolve_watermark_version(watermark_version)
+    max_dur = max_duration_seconds if max_duration_seconds is not None else (policy.max_duration_seconds if policy is not None else DEFAULT_MAX_DURATION_SECONDS)
+    allow_bitmap = allow_bitmap_subs if allow_bitmap_subs is not None else (policy.allow_bitmap_subs if policy is not None else False)
     _validate_format_and_duration(probe, max_duration_seconds=max_dur, code_prefix="post_cdr")
 
     if probe.chapter_count != 0:
@@ -417,13 +400,27 @@ def verify_post_cdr_probe(
             code="post_cdr_chapters_present",
             details={"chapter_count": probe.chapter_count},
         )
-    for key, _val in probe.format_tags:
-        if key.strip().lower() not in ALLOWED_MUXER_TAGS:
-            raise MediaVerificationError(
-                f"post-CDR MKV contains unexpected global tag '{key}'",
-                code="post_cdr_unexpected_format_tag",
-                details={"tag": key},
-            )
+    expected_watermarks = {WATERMARK_VERIFIED_TAG: WATERMARK_VERIFIED_VALUE, WATERMARK_VERSION_TAG: ver}
+    seen_watermarks: dict[str, str] = {}
+    for key, val in probe.format_tags:
+        k = key.strip()
+        if k in expected_watermarks:
+            if val != expected_watermarks[k]:
+                raise MediaVerificationError(
+                    f"post-CDR MKV watermark '{k}' has invalid value '{val}'",
+                    code="post_cdr_invalid_watermark",
+                    details={"tag": k, "expected": expected_watermarks[k], "actual": val},
+                )
+            seen_watermarks[k] = val
+        elif k.lower() not in ALLOWED_MUXER_TAGS:
+            raise MediaVerificationError(f"post-CDR MKV contains unexpected global tag '{key}'", code="post_cdr_unexpected_format_tag", details={"tag": key})
+    missing_wm = [k for k in expected_watermarks if k not in seen_watermarks]
+    if missing_wm:
+        raise MediaVerificationError(
+            f"post-CDR MKV missing required watermark tag(s): {', '.join(missing_wm)}",
+            code="post_cdr_missing_watermark",
+            details={"missing": missing_wm},
+        )
 
     allowed_subs = COPY_SUBTITLE_CODECS | BITMAP_SUBTITLE_CODECS if allow_bitmap else COPY_SUBTITLE_CODECS
     video_count = 0

@@ -116,6 +116,13 @@ class StderrProgressRenderer:
         self._last_stage = event.stage
         self._last_emit_monotonic = now
 
+    def flush_line(self) -> None:
+        """Terminate an open TTY progress line without closing the renderer."""
+        if self._is_tty and self._tty_line_open:
+            self._stream.write("\n")
+            self._stream.flush()
+            self._tty_line_open = False
+
     def close(self) -> None:
         """Emit one trailing newline if a TTY progress line is currently open."""
         if self._closed:

@@ -15,6 +15,7 @@ from typing import Any
 
 from torrent_quarantine.domain import (
     EBML_MAGIC,
+    JobControlError,
     MediaVerificationError,
     NetguardHandle,
     PathSecurityError,
@@ -272,13 +273,16 @@ class TestPipelineS13FetchSuccess(unittest.TestCase):
                 id_generator=FakeIdGenerator("tq-abcdef123456"),
             )
 
-            # Verify exact lifecycle ordering (including teardown-before-read before Stage 2).
+            # Verify exact lifecycle ordering (Stage 1a netguard stopped before Stage 1b netguard starts).
             self.assertEqual(
                 events,
                 [
                     "start_netguard",
                     "verify_netguard_ready",
                     "fetch_metadata",
+                    "stop_netguard",
+                    "start_netguard",
+                    "verify_netguard_ready",
                     "download_selected",
                     "stop_netguard",
                     "stage2:remux",
@@ -305,13 +309,15 @@ class TestPipelineS13FetchSuccess(unittest.TestCase):
             self.assertNotEqual(sandbox.calls[0]["stage_dir"], sandbox.calls[1]["stage_dir"])
             self.assertNotEqual(sandbox.calls[0]["state_dir"], sandbox.calls[1]["state_dir"])
 
-            # Promoted outputs: only MKV + SRT + report, 0644, unselected info.nfo never promoted.
-            out_names = sorted(p.name for p in output_dir.iterdir())
+            # Promoted outputs live in dedicated ReleasePack/ subfolder: MKV + SRT + report, 0644.
+            run_dir = output_dir / "ReleasePack"
+            self.assertEqual([p.name for p in output_dir.iterdir()], ["ReleasePack"])
+            out_names = sorted(p.name for p in run_dir.iterdir())
             self.assertEqual(out_names, ["Episode_01.mkv", "Episode_01.srt", "tq-abcdef123456.quarantine-report.json"])
-            self.assertEqual((output_dir / "Episode_01.mkv").read_bytes(), SAMPLE_MKV_CLEAN)
-            self.assertEqual((output_dir / "Episode_01.srt").read_bytes(), SAMPLE_SRT_CLEAN)
-            self.assertEqual(stat.S_IMODE(os.lstat(output_dir / "Episode_01.mkv").st_mode), 0o644)
-            self.assertEqual(stat.S_IMODE(os.lstat(output_dir / "Episode_01.srt").st_mode), 0o644)
+            self.assertEqual((run_dir / "Episode_01.mkv").read_bytes(), SAMPLE_MKV_CLEAN)
+            self.assertEqual((run_dir / "Episode_01.srt").read_bytes(), SAMPLE_SRT_CLEAN)
+            self.assertEqual(stat.S_IMODE(os.lstat(run_dir / "Episode_01.mkv").st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(os.lstat(run_dir / "Episode_01.srt").st_mode), 0o644)
 
             # Report has host-computed hashes and sanitized worker strings.
             report_data = json.loads(result.promotion.report_path.read_text(encoding="utf-8"))
@@ -328,6 +334,65 @@ class TestPipelineS13FetchSuccess(unittest.TestCase):
 
             # Job directory wiped on success.
             self.assertFalse((work_root / "tq-abcdef123456").exists())
+
+    def test_fetch_magnet_preflight_decline_stops_stage1a_and_skips_stage1b(self) -> None:
+        torrent_bytes, btih = _make_torrent_bytes(
+            name=b"DeclinedPack",
+            files=[{b"length": len(SAMPLE_MKV_RAW), b"path": [b"movie.mkv"]}],
+        )
+        magnet = f"magnet:?xt=urn:btih:{btih}"
+        events: list[str] = []
+        net = FakeNetworkPlane(events)
+        dl = FakeDownloader(
+            events,
+            on_fetch_metadata=lambda _uri, meta_dir: (meta_dir / f"{btih}.torrent").write_bytes(torrent_bytes),
+        )
+        sandbox = FakeSandbox(events)
+        seen_dirs: list[Path] = []
+
+        def _decline(decision: Any, target_dir: Path) -> bool:
+            seen_dirs.append(target_dir)
+            self.assertEqual(decision.torrent_name, "DeclinedPack")
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            with self.assertRaises(JobControlError) as ctx:
+                fetch_magnet(
+                    magnet, output_dir, work_root=work_root, network_plane=net, downloader=dl,
+                    sandbox=sandbox, clock=FakeClock(), id_generator=FakeIdGenerator("tq-decline001"),
+                    confirm_preflight=_decline,
+                )
+            self.assertEqual(ctx.exception.code, "preflight_declined")
+            self.assertEqual(seen_dirs, [output_dir / "DeclinedPack"])
+            self.assertEqual(events, ["start_netguard", "verify_netguard_ready", "fetch_metadata", "stop_netguard"])
+            self.assertFalse((work_root / "tq-decline001").exists())
+            self.assertFalse(output_dir.exists())
+
+    def test_custom_output_name_and_collision_fail_closed_before_stage1b(self) -> None:
+        torrent_bytes, btih = _make_torrent_bytes(name=b"Pack")
+        magnet = f"magnet:?xt=urn:btih:{btih}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root, output_dir = root / "work", root / "out"
+            (output_dir / "ExistingRun").mkdir(parents=True)
+            events: list[str] = []
+            dl = FakeDownloader(events, on_fetch_metadata=lambda _u, m: (m / f"{btih}.torrent").write_bytes(torrent_bytes))
+            with self.assertRaises(PathSecurityError):
+                fetch_magnet(
+                    magnet, output_dir, work_root=work_root, network_plane=FakeNetworkPlane(events), downloader=dl,
+                    sandbox=FakeSandbox(events), clock=FakeClock(), id_generator=FakeIdGenerator("tq-badname01"),
+                    output_name="../escape",
+                )
+            with self.assertRaises(PromotionError) as ctx:
+                fetch_magnet(
+                    magnet, output_dir, work_root=work_root, network_plane=FakeNetworkPlane(events), downloader=dl,
+                    sandbox=FakeSandbox(events), clock=FakeClock(), id_generator=FakeIdGenerator("tq-exists001"),
+                    output_name="ExistingRun",
+                )
+            self.assertEqual(ctx.exception.code, "promotion_target_exists")
+            self.assertEqual(events, [])
 
 
 class TestPipelineS14FailureAndHygiene(unittest.TestCase):
@@ -488,7 +553,9 @@ class TestPipelineS15VerifyLocalAndInspect(unittest.TestCase):
             self.assertEqual(os.lstat(mkv_a).st_mtime_ns, before_stat.st_mtime_ns)
             self.assertEqual(stat.S_IMODE(os.lstat(mkv_a).st_mode), stat.S_IMODE(before_stat.st_mode))
 
-            out_names = sorted(p.name for p in output_dir.iterdir())
+            run_dir = output_dir / "src"
+            self.assertEqual([p.name for p in output_dir.iterdir()], ["src"])
+            out_names = sorted(p.name for p in run_dir.iterdir())
             self.assertEqual(out_names, ["clip.mkv", "clip__02.mkv", "sub.srt", "tq-local0000001.quarantine-report.json"])
             self.assertFalse((work_root / "tq-local0000001").exists())
 
@@ -508,7 +575,7 @@ class TestPipelineS15VerifyLocalAndInspect(unittest.TestCase):
                 id_generator=FakeIdGenerator("tq-local0000002"),
             )
             self.assertEqual(events, [])
-            self.assertEqual((root / "out" / "solo.srt").read_bytes(), SAMPLE_SRT_CLEAN)
+            self.assertEqual((root / "out" / "solo" / "solo.srt").read_bytes(), SAMPLE_SRT_CLEAN)
             self.assertEqual(len(result.report.files), 1)
             self.assertEqual(result.report.files[0].kind, "srt")
 

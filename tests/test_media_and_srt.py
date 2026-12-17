@@ -6,10 +6,14 @@ import math
 import unittest
 from typing import Any
 
+from torrent_quarantine import __version__
 from torrent_quarantine.domain import (
     ALLOWED_AUDIO_CODECS,
     ALLOWED_VIDEO_CODECS,
     EBML_MAGIC,
+    WATERMARK_VERIFIED_TAG,
+    WATERMARK_VERIFIED_VALUE,
+    WATERMARK_VERSION_TAG,
     MediaVerificationError,
     MkvProbeResult,
     PolicyConfig,
@@ -300,10 +304,35 @@ class TestMkvCdrPlannerS8(unittest.TestCase):
         self.assertNotIn("-0:t", args)
         self.assertNotIn("-map -0:t", " ".join(args))
 
-        # Required global/stream/chapter stripping flags
+        # Required global/stream/chapter stripping flags + verification watermarks
         self.assertEqual(args[args.index("-map_metadata") + 1], "-1")
         self.assertEqual(args[args.index("-map_metadata:s") + 1], "-1")
         self.assertEqual(args[args.index("-map_chapters") + 1], "-1")
+        metadata_vals = [args[i + 1] for i, tok in enumerate(args) if tok == "-metadata"]
+        self.assertEqual(
+            metadata_vals,
+            [
+                f"{WATERMARK_VERIFIED_TAG}={WATERMARK_VERIFIED_VALUE}",
+                f"{WATERMARK_VERSION_TAG}={__version__}",
+            ],
+        )
+        self.assertGreater(args.index("-metadata"), args.index("-map_metadata"))
+
+        custom_plan = plan_mkv_cdr(
+            probe,
+            input_name="/workspace/raw/movie.mkv",
+            output_name="/workspace/staging/movie.mkv",
+            watermark_version="0.9.9",
+        )
+        self.assertIn(f"{WATERMARK_VERSION_TAG}=0.9.9", custom_plan.ffmpeg_args)
+        with self.assertRaises(MediaVerificationError) as wm_ctx:
+            plan_mkv_cdr(
+                probe,
+                input_name="/workspace/raw/movie.mkv",
+                output_name="/workspace/staging/movie.mkv",
+                watermark_version="0.2.0\nEvil",
+            )
+        self.assertEqual(wm_ctx.exception.code, "mkv_invalid_watermark_version")
 
         # Explicit positive -map entries only for kept streams
         mapped = [args[i + 1] for i, tok in enumerate(args) if tok == "-map"]
@@ -342,7 +371,11 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
             format_names=("matroska", "webm"),
             duration_seconds=120.0,
             chapter_count=0,
-            format_tags=(("ENCODER", "Lavf61.7.100"),),
+            format_tags=(
+                ("ENCODER", "Lavf61.7.100"),
+                (WATERMARK_VERIFIED_TAG, WATERMARK_VERIFIED_VALUE),
+                (WATERMARK_VERSION_TAG, __version__),
+            ),
             streams=(
                 StreamInfo(
                     index=0,
@@ -369,6 +402,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=base.streams,
                     chapter_count=2,
                 ),
@@ -381,15 +415,91 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                     duration_seconds=base.duration_seconds,
                     streams=base.streams,
                     chapter_count=0,
-                    format_tags=(("ENCODER", "Lavf"), ("title", "leak")),
+                    format_tags=(*base.format_tags, ("title", "leak")),
                 ),
                 "post_cdr_unexpected_format_tag",
+            ),
+            (
+                "missing_watermark",
+                MkvProbeResult(
+                    format_names=base.format_names,
+                    duration_seconds=base.duration_seconds,
+                    streams=base.streams,
+                    chapter_count=0,
+                    format_tags=(("ENCODER", "Lavf"),),
+                ),
+                "post_cdr_missing_watermark",
+            ),
+            (
+                "missing_version_watermark",
+                MkvProbeResult(
+                    format_names=base.format_names,
+                    duration_seconds=base.duration_seconds,
+                    streams=base.streams,
+                    chapter_count=0,
+                    format_tags=(("ENCODER", "Lavf"), (WATERMARK_VERIFIED_TAG, WATERMARK_VERIFIED_VALUE)),
+                ),
+                "post_cdr_missing_watermark",
+            ),
+            (
+                "invalid_verified_watermark",
+                MkvProbeResult(
+                    format_names=base.format_names,
+                    duration_seconds=base.duration_seconds,
+                    streams=base.streams,
+                    chapter_count=0,
+                    format_tags=((WATERMARK_VERIFIED_TAG, "0"), (WATERMARK_VERSION_TAG, __version__)),
+                ),
+                "post_cdr_invalid_watermark",
+            ),
+            (
+                "invalid_version_watermark",
+                MkvProbeResult(
+                    format_names=base.format_names,
+                    duration_seconds=base.duration_seconds,
+                    streams=base.streams,
+                    chapter_count=0,
+                    format_tags=((WATERMARK_VERIFIED_TAG, WATERMARK_VERIFIED_VALUE), (WATERMARK_VERSION_TAG, "0.0.0-spoof")),
+                ),
+                "post_cdr_invalid_watermark",
+            ),
+            (
+                "lowercase_watermark_key",
+                MkvProbeResult(
+                    format_names=base.format_names,
+                    duration_seconds=base.duration_seconds,
+                    streams=base.streams,
+                    chapter_count=0,
+                    format_tags=((WATERMARK_VERIFIED_TAG.lower(), WATERMARK_VERIFIED_VALUE), (WATERMARK_VERSION_TAG, __version__)),
+                ),
+                "post_cdr_unexpected_format_tag",
+            ),
+            (
+                "watermark_on_stream",
+                MkvProbeResult(
+                    format_names=base.format_names,
+                    duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
+                    streams=(
+                        StreamInfo(
+                            index=0,
+                            codec_type="video",
+                            codec_name="h264",
+                            width=1920,
+                            height=1080,
+                            tags=((WATERMARK_VERIFIED_TAG, WATERMARK_VERIFIED_VALUE),),
+                        ),
+                    ),
+                    chapter_count=0,
+                ),
+                "post_cdr_unexpected_stream_tag",
             ),
             (
                 "unexpected_stream_tag",
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=(
                         StreamInfo(
                             index=0,
@@ -409,6 +519,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=(*base.streams, StreamInfo(index=3, codec_type="attachment", codec_name="ttf")),
                     chapter_count=0,
                 ),
@@ -419,6 +530,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=(
                         *base.streams,
                         StreamInfo(
@@ -439,6 +551,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=(*base.streams, StreamInfo(index=3, codec_type="data", codec_name="bin_data")),
                     chapter_count=0,
                 ),
@@ -449,6 +562,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=(*base.streams, StreamInfo(index=3, codec_type="subtitle", codec_name="ass")),
                     chapter_count=0,
                 ),
@@ -459,6 +573,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=(*base.streams, StreamInfo(index=3, codec_type="subtitle", codec_name="ssa")),
                     chapter_count=0,
                 ),
@@ -469,6 +584,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=(
                         *base.streams,
                         StreamInfo(index=3, codec_type="subtitle", codec_name="hdmv_pgs_subtitle"),
@@ -482,6 +598,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
                 MkvProbeResult(
                     format_names=base.format_names,
                     duration_seconds=base.duration_seconds,
+                    format_tags=base.format_tags,
                     streams=(
                         StreamInfo(index=0, codec_type="video", codec_name="h264", width=1920, height=1080),
                         StreamInfo(index=1, codec_type="audio", codec_name="wmav2"),
@@ -502,6 +619,7 @@ class TestPostCdrAuditAndSmokeS9(unittest.TestCase):
         bitmap_probe = MkvProbeResult(
             format_names=base.format_names,
             duration_seconds=base.duration_seconds,
+            format_tags=base.format_tags,
             streams=(
                 *base.streams,
                 StreamInfo(index=3, codec_type="subtitle", codec_name="hdmv_pgs_subtitle"),

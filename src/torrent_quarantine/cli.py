@@ -9,7 +9,7 @@ import re
 import signal
 import sys
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TextIO
@@ -21,7 +21,7 @@ from torrent_quarantine.adapters.runtime_netguard import PodmanNetguardAdapter
 from torrent_quarantine.adapters.sandbox_agent_cli import AgentSandboxCliAdapter
 from torrent_quarantine.adapters.state_store_fs import FileJobStateStore
 from torrent_quarantine.adapters.system_std import SubprocessRunner, SystemClock, UuidIdGenerator
-from torrent_quarantine.domain.errors import TorrentQuarantineError
+from torrent_quarantine.domain.errors import JobControlError, TorrentQuarantineError
 from torrent_quarantine.domain.models import (
     DEFAULT_MAX_FILES,
     DEFAULT_MAX_TOTAL_BYTES,
@@ -29,7 +29,9 @@ from torrent_quarantine.domain.models import (
     DEFAULT_TIMEOUT_SECONDS,
     SCHEMA_VERSION,
     PolicyConfig,
+    PreflightDecision,
 )
+from torrent_quarantine.domain.progress import format_preflight_summary
 from torrent_quarantine.ports.runtime import (
     ContainerControlPort,
     DownloaderRuntimePort,
@@ -124,6 +126,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Stage 1b/Stage 2 timeout in seconds.")
     p_fetch.add_argument("--metadata-timeout", type=int, default=DEFAULT_METADATA_TIMEOUT_SECONDS, help="Stage 1a metadata timeout in seconds.")
     p_fetch.add_argument("--keep-quarantine-on-fail", action="store_true", help="Retain mode-0700 job_dir on failure for inspection.")
+    p_fetch.add_argument("--name", dest="output_name", default=None, help="Dedicated subfolder name inside --output-dir (defaults to sanitized torrent name).")
+    p_fetch.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompt after Stage 1a preflight.")
     p_fetch.add_argument("--progress", action="store_true", help="Render live progress to stderr.")
     p_fetch.add_argument("--sandbox-bin", default=None, help="Explicit path or name of the agent-sandbox binary.")
     p_fetch.add_argument("--work-root", type=Path, default=None, help="Override quarantine job working directory root.")
@@ -137,6 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_local.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES, help="Maximum number of local media files.")
     p_local.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Stage 2 timeout in seconds.")
     p_local.add_argument("--keep-quarantine-on-fail", action="store_true", help="Retain mode-0700 job_dir on failure for inspection.")
+    p_local.add_argument("--name", dest="output_name", default=None, help="Dedicated subfolder name inside --output-dir (defaults to sanitized input name).")
     p_local.add_argument("--progress", action="store_true", help="Render live progress to stderr.")
     p_local.add_argument("--sandbox-bin", default=None, help="Explicit path or name of the agent-sandbox binary.")
     p_local.add_argument("--work-root", type=Path, default=None, help="Override quarantine job working directory root.")
@@ -263,6 +268,29 @@ def _emit_human_success(stream: TextIO, command: str, data: Mapping[str, Any]) -
         stream.write(f"cancel ok: job_id={data.get('job_id')} stage={data.get('stage')} removed_job_dir={removed}\n")
 
 
+def _make_preflight_confirmer(inp: TextIO, err: TextIO, progress: ProgressReporterPort) -> Callable[[PreflightDecision, Path], bool]:
+    try:
+        is_tty = bool(inp.isatty())
+    except (AttributeError, OSError, ValueError):
+        is_tty = False
+
+    def _confirm(decision: PreflightDecision, target_dir: Path) -> bool:
+        if not is_tty:
+            raise JobControlError(
+                "interactive confirmation required (stdin is not a TTY); re-run with --yes to proceed",
+                code="confirmation_required",
+                details={"infohash_hex": decision.infohash_hex, "target_output_dir": str(target_dir)},
+            )
+        if isinstance(progress, StderrProgressRenderer):
+            progress.flush_line()
+        err.write(format_preflight_summary(decision, target_output_dir=str(target_dir)))
+        err.write("Proceed with download? [y/N]: ")
+        err.flush()
+        return inp.readline().strip().lower() in {"y", "yes"}
+
+    return _confirm
+
+
 def _detect_raw_command(argv: Sequence[str]) -> str:
     known = {"build", "fetch", "verify-local", "inspect-torrent", "verify", "status", "pause", "resume", "cancel"}
     for token in argv:
@@ -285,11 +313,13 @@ def main(
     repo_root: Path | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
+    stdin: TextIO | None = None,
     env: Mapping[str, str] | None = None,
 ) -> int:
     """CLI entry point returning ``0`` on success and ``2`` on any failure."""
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
+    inp = sys.stdin if stdin is None else stdin
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     want_json = "--json" in raw_argv
     command_hint = _detect_raw_command(raw_argv)
@@ -337,6 +367,7 @@ def main(
             data = decision.to_dict()
         elif command == "fetch":
             policy = _policy_from_args(ns)
+            confirmer = None if bool(ns.yes) else _make_preflight_confirmer(inp, err, eff_progress)
             with _sigterm_as_keyboard_interrupt():
                 result = fetch_magnet(
                     ns.magnet_uri,
@@ -350,6 +381,8 @@ def main(
                     policy=policy,
                     state_store=eff_state_store,
                     progress_reporter=eff_progress,
+                    output_name=ns.output_name,
+                    confirm_preflight=confirmer,
                 )
             data = result.to_dict()
         elif command == "verify-local":
@@ -364,6 +397,7 @@ def main(
                 policy=policy,
                 state_store=eff_state_store,
                 progress_reporter=eff_progress,
+                output_name=ns.output_name,
             )
             data = result.to_dict()
         elif command == "verify":

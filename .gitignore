@@ -8,3 +8,5 @@ agents/var/
 dist/
 build/
 *.egg-info/
+
+agents/

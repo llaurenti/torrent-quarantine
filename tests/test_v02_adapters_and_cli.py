@@ -715,7 +715,7 @@ class TestCliV02EndToEndS31(unittest.TestCase):
             id_gen = _SeqIdGen()
             f_out, f_err = io.StringIO(), io.StringIO()
             rc_f = cli.main(
-                ["fetch", magnet, "--output-dir", str(out_fetch), "--work-root", str(work_root), "--progress", "--json"],
+                ["fetch", magnet, "--output-dir", str(out_fetch), "--work-root", str(work_root), "--yes", "--progress", "--json"],
                 network_plane=_CliFakeNetguard(),
                 downloader=_CliFakeObservableDownloader(torrent_bytes),
                 sandbox=_CliFakeSandbox(),
@@ -778,7 +778,7 @@ class TestCliV02EndToEndS31(unittest.TestCase):
 
             f_out, f_err = io.StringIO(), io.StringIO()
             rc_pause = cli.main(
-                ["fetch", magnet, "--output-dir", str(out_dir), "--work-root", str(work_root), "--progress", "--json"],
+                ["fetch", magnet, "--output-dir", str(out_dir), "--work-root", str(work_root), "--yes", "--progress", "--json"],
                 network_plane=_CliFakeNetguard(),
                 downloader=_CliFakeObservableDownloader(torrent_bytes, raise_sigterm=True),
                 sandbox=_CliFakeSandbox(),
@@ -833,7 +833,7 @@ class TestCliV02EndToEndS31(unittest.TestCase):
             self.assertEqual(r_dl.resume_flags, [True])
             self.assertIn("[1b download]", r_err.getvalue())
             self.assertIn("[done]", r_err.getvalue())
-            self.assertTrue((out_dir / "movie.mkv").is_file())
+            self.assertTrue((out_dir / "SampleRelease" / "movie.mkv").is_file())
             self.assertTrue((work_root / "history" / f"{job_id}.json").is_file())
 
     def test_pause_and_cancel_cli_envelopes_and_error_exit_2(self) -> None:
@@ -918,6 +918,120 @@ class TestCliV02EndToEndS31(unittest.TestCase):
                     saw_progress = True
         self.assertTrue({"status", "pause", "resume", "cancel"}.issubset(commands))
         self.assertTrue(saw_progress)
+
+    def test_fetch_confirmation_nontty_tty_approve_decline_and_custom_name(self) -> None:
+        class _TtyStringIO(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir, work_root, src_dir = root / "out", root / "work", root / "src"
+            src_dir.mkdir()
+            (src_dir / "movie.mkv").write_bytes(_VALID_MKV_BYTES)
+            torrent_bytes, btih = _make_sample_torrent()
+            magnet = f"magnet:?xt=urn:btih:{btih}&tr=https://tracker.example/announce"
+
+            # 1. Non-TTY without --yes fails closed with confirmation_required before Stage 1b.
+            dl_nontty = _CliFakeObservableDownloader(torrent_bytes)
+            nt_out, nt_err = io.StringIO(), io.StringIO()
+            rc_nt = cli.main(
+                ["fetch", magnet, "--output-dir", str(out_dir), "--work-root", str(work_root), "--json"],
+                network_plane=_CliFakeNetguard(),
+                downloader=dl_nontty,
+                sandbox=_CliFakeSandbox(),
+                clock=_StepClock(),
+                id_generator=_SeqIdGen(),
+                stdout=nt_out,
+                stderr=nt_err,
+                stdin=io.StringIO("y\n"),
+            )
+            self.assertEqual(rc_nt, 2)
+            self.assertEqual(json.loads(nt_out.getvalue())["error"]["code"], "confirmation_required")
+            self.assertEqual(dl_nontty.resume_flags, [])
+
+            # 2. Fake TTY answering 'n' declines cleanly with preflight_declined and records history.
+            dl_dec = _CliFakeObservableDownloader(torrent_bytes)
+            dec_out, dec_err = io.StringIO(), io.StringIO()
+            rc_dec = cli.main(
+                ["fetch", magnet, "--output-dir", str(out_dir), "--work-root", str(work_root), "--json"],
+                network_plane=_CliFakeNetguard(),
+                downloader=dl_dec,
+                sandbox=_CliFakeSandbox(),
+                clock=_StepClock(),
+                id_generator=_SeqIdGen(),
+                stdout=dec_out,
+                stderr=dec_err,
+                stdin=_TtyStringIO("n\n"),
+            )
+            self.assertEqual(rc_dec, 2)
+            self.assertEqual(json.loads(dec_out.getvalue())["error"]["code"], "preflight_declined")
+            self.assertEqual(dl_dec.resume_flags, [])
+            self.assertIn("SampleRelease", dec_err.getvalue())
+            self.assertIn("Proceed with download? [y/N]:", dec_err.getvalue())
+
+            # 3. Fake TTY answering 'y' approves, prints summary to stderr, keeps stdout pure JSON, and promotes into SampleRelease/.
+            dl_yes = _CliFakeObservableDownloader(torrent_bytes)
+            yes_out, yes_err = io.StringIO(), io.StringIO()
+            rc_yes = cli.main(
+                ["fetch", magnet, "--output-dir", str(out_dir), "--work-root", str(work_root), "--json"],
+                network_plane=_CliFakeNetguard(),
+                downloader=dl_yes,
+                sandbox=_CliFakeSandbox(),
+                clock=_StepClock(),
+                id_generator=_SeqIdGen(),
+                stdout=yes_out,
+                stderr=yes_err,
+                stdin=_TtyStringIO("y\n"),
+            )
+            self.assertEqual(rc_yes, 0, msg=yes_out.getvalue() + yes_err.getvalue())
+            self.assertTrue(json.loads(yes_out.getvalue())["ok"])
+            self.assertEqual(dl_yes.resume_flags, [False])
+            self.assertIn("movie.mkv", yes_err.getvalue())
+            self.assertTrue((out_dir / "SampleRelease" / "movie.mkv").is_file())
+
+            # 4. --name CustomRun and --name LocalRun create dedicated folders and fail closed on collision.
+            c_out, c_err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                cli.main(
+                    ["fetch", magnet, "--output-dir", str(out_dir), "--name", "CustomRun", "--yes", "--work-root", str(work_root), "--json"],
+                    network_plane=_CliFakeNetguard(),
+                    downloader=_CliFakeObservableDownloader(torrent_bytes),
+                    sandbox=_CliFakeSandbox(),
+                    clock=_StepClock(),
+                    id_generator=_SeqIdGen(),
+                    stdout=c_out,
+                    stderr=c_err,
+                ),
+                0,
+            )
+            self.assertTrue((out_dir / "CustomRun" / "movie.mkv").is_file())
+
+            l_out, l_err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                cli.main(
+                    ["verify-local", str(src_dir), "--output-dir", str(out_dir), "--name", "LocalRun", "--work-root", str(work_root), "--json"],
+                    sandbox=_CliFakeSandbox(),
+                    clock=_StepClock(),
+                    id_generator=_SeqIdGen(),
+                    stdout=l_out,
+                    stderr=l_err,
+                ),
+                0,
+            )
+            self.assertTrue((out_dir / "LocalRun" / "movie.mkv").is_file())
+
+            dup_out, dup_err = io.StringIO(), io.StringIO()
+            rc_dup = cli.main(
+                ["verify-local", str(src_dir), "--output-dir", str(out_dir), "--name", "LocalRun", "--work-root", str(work_root), "--json"],
+                sandbox=_CliFakeSandbox(),
+                clock=_StepClock(),
+                id_generator=_SeqIdGen(),
+                stdout=dup_out,
+                stderr=dup_err,
+            )
+            self.assertEqual(rc_dup, 2)
+            self.assertEqual(json.loads(dup_out.getvalue())["error"]["code"], "promotion_target_exists")
 
 
 if __name__ == "__main__":
