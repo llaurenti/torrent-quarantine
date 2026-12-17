@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from torrent_quarantine.adapters.aria2_control import PodmanContainerController
+from torrent_quarantine.adapters.doctor import format_doctor_report, run_doctor
 from torrent_quarantine.adapters.progress_stderr import NullProgressReporter, StderrProgressRenderer
-from torrent_quarantine.adapters.runtime_aria2 import PodmanAria2Adapter
+from torrent_quarantine.adapters.runtime_aria2 import PodmanAria2Adapter, resolve_build_context
 from torrent_quarantine.adapters.runtime_netguard import PodmanNetguardAdapter
 from torrent_quarantine.adapters.sandbox_agent_cli import AgentSandboxCliAdapter
 from torrent_quarantine.adapters.state_store_fs import FileJobStateStore
@@ -39,27 +40,15 @@ from torrent_quarantine.ports.runtime import (
     SandboxVerifierPort,
 )
 from torrent_quarantine.ports.state import JobStateStorePort, ProgressReporterPort
-from torrent_quarantine.ports.system import ClockPort, IdGeneratorPort
+from torrent_quarantine.ports.system import ClockPort, IdGeneratorPort, ProcessRunnerPort
 from torrent_quarantine.services.job_control import cancel_job, get_job_status, list_jobs_status, pause_job, resume_job
 from torrent_quarantine.services.pipeline import fetch_magnet, inspect_torrent, verify_local
 from torrent_quarantine.services.verify_suite import run_verify_suite
 
 _SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)\s*$")
 _SIZE_UNITS: dict[str, int] = {
-    "": 1,
-    "b": 1,
-    "k": 1024,
-    "kib": 1024,
-    "kb": 1000,
-    "m": 1024**2,
-    "mib": 1024**2,
-    "mb": 1000**2,
-    "g": 1024**3,
-    "gib": 1024**3,
-    "gb": 1000**3,
-    "t": 1024**4,
-    "tib": 1024**4,
-    "tb": 1000**4,
+    "": 1, "b": 1, "k": 1024, "kib": 1024, "kb": 1000, "m": 1024**2, "mib": 1024**2, "mb": 1000**2,
+    "g": 1024**3, "gib": 1024**3, "gb": 1000**3, "t": 1024**4, "tib": 1024**4, "tb": 1000**4,
 }
 
 
@@ -115,6 +104,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_build = sub.add_parser("build", help="Build local net-guard, downloader, and verifier Podman images.")
     p_build.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+
+    p_doctor = sub.add_parser("doctor", help="Check host prerequisites (Python, rootless Podman, pasta, agent-sandbox, local images).")
+    p_doctor.add_argument("--sandbox-bin", default=None, help="Explicit path or name of the agent-sandbox binary.")
+    p_doctor.add_argument("--json", action="store_true", help="Emit structured JSON output.")
 
     p_fetch = sub.add_parser("fetch", help="Download a magnet URI in Stage 1, CDR-remux in Stage 2, and promote atomically.")
     p_fetch.add_argument("magnet_uri", help="BitTorrent v1 magnet:? URI.")
@@ -238,6 +231,8 @@ def _format_status_line(item: Mapping[str, Any]) -> str:
 def _emit_human_success(stream: TextIO, command: str, data: Mapping[str, Any]) -> None:
     if command == "build":
         stream.write(f"built {len(data.get('images', []))} images: {', '.join(data.get('images', []))}\n")
+    elif command == "doctor":
+        stream.write(format_doctor_report(data))
     elif command == "inspect-torrent":
         stream.write(
             f"preflight ok: infohash={data.get('infohash_hex')} mkv={data.get('mkv_count')} "
@@ -292,7 +287,7 @@ def _make_preflight_confirmer(inp: TextIO, err: TextIO, progress: ProgressReport
 
 
 def _detect_raw_command(argv: Sequence[str]) -> str:
-    known = {"build", "fetch", "verify-local", "inspect-torrent", "verify", "status", "pause", "resume", "cancel"}
+    known = {"build", "doctor", "fetch", "verify-local", "inspect-torrent", "verify", "status", "pause", "resume", "cancel"}
     for token in argv:
         if token in known:
             return token
@@ -310,6 +305,7 @@ def main(
     state_store: JobStateStorePort | None = None,
     container_control: ContainerControlPort | None = None,
     progress_reporter: ProgressReporterPort | None = None,
+    process_runner: ProcessRunnerPort | None = None,
     repo_root: Path | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
@@ -339,7 +335,7 @@ def main(
 
     command = str(ns.command)
     use_json = bool(getattr(ns, "json", False))
-    runner = SubprocessRunner()
+    runner: ProcessRunnerPort = SubprocessRunner() if process_runner is None else process_runner
     eff_clock: ClockPort = SystemClock() if clock is None else clock
     eff_id_gen: IdGeneratorPort = UuidIdGenerator() if id_generator is None else id_generator
     eff_net: NetworkPlanePort = PodmanNetguardAdapter(runner, clock=eff_clock) if network_plane is None else network_plane
@@ -359,8 +355,17 @@ def main(
 
     try:
         if command == "build":
-            images = eff_dl.build_images(eff_repo_root)
+            with resolve_build_context(repo_root) as ctx_root:
+                images = eff_dl.build_images(ctx_root)
             data: dict[str, Any] = {"images": list(images)}
+        elif command == "doctor":
+            report = run_doctor(runner, sandbox_bin=ns.sandbox_bin, env=env)
+            if not report["ok"]:
+                if use_json:
+                    raise TorrentQuarantineError("environment checks failed", code="doctor_checks_failed", details=report)
+                err.write(format_doctor_report(report))
+                return 2
+            data = report
         elif command == "inspect-torrent":
             policy = _policy_from_args(ns)
             decision = inspect_torrent(ns.torrent_file, policy=policy)

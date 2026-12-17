@@ -7,6 +7,7 @@ from torrent_quarantine.adapters.aria2_control import (
     build_aria2_resume_argv,
     run_stage1b_observed,
 )
+from torrent_quarantine.adapters.doctor import format_doctor_report, run_doctor
 from torrent_quarantine.adapters.progress_stderr import (
     DEFAULT_NON_TTY_INTERVAL_SECONDS,
     DEFAULT_TERMINAL_COLUMNS,
@@ -23,6 +24,7 @@ from torrent_quarantine.adapters.runtime_aria2 import (
     build_downloader_rm_argv,
     build_image_argv,
     measure_directory_bytes,
+    resolve_build_context,
 )
 from torrent_quarantine.adapters.runtime_netguard import (
     NETGUARD_CONTAINER_PREFIX,
@@ -138,11 +140,14 @@ __all__ = [
     "build_sandbox_exec_argv",
     "build_sandbox_up_argv",
     "discover_sandbox_binary",
+    "format_doctor_report",
     "generate_synthetic_fixture",
     "load_manifest",
     "measure_directory_bytes",
     "probe_mkv_file",
+    "resolve_build_context",
     "run_audit_mode",
+    "run_doctor",
     "run_remux_mode",
     "run_stage1b_observed",
     "verify_netguard_rules_output",

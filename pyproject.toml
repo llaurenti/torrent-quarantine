@@ -13,8 +13,25 @@ requires-python = ">=3.12"
 [project.scripts]
 torrent-quarantine = "torrent_quarantine.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = [
+    "torrent_quarantine",
+    "torrent_quarantine.domain",
+    "torrent_quarantine.ports",
+    "torrent_quarantine.services",
+    "torrent_quarantine.adapters",
+    "torrent_quarantine._images",
+    "torrent_quarantine._images.netguard",
+]
+
+[tool.setuptools.package-dir]
+torrent_quarantine = "src/torrent_quarantine"
+"torrent_quarantine._images" = "images"
+"torrent_quarantine._images.netguard" = "images/netguard"
+
+[tool.setuptools.package-data]
+"torrent_quarantine._images" = ["*.Containerfile", "*.py"]
+"torrent_quarantine._images.netguard" = ["*.nft", "*.sh"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

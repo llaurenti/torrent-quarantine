@@ -320,13 +320,20 @@ class PodmanNetguardAdapter:
                 details={"container_name": container_name},
             ) from exc
         if result.returncode != 0:
+            stderr_text = result.stderr.strip()
+            lowered = stderr_text.lower()
+            hint = (
+                " (hint: run 'torrent-quarantine build' first)"
+                if any(tok in lowered for tok in ("image not known", "no such image", "unable to find image", "short-name resolution"))
+                else ""
+            )
             raise ContainerRuntimeError(
-                f"net-guard container '{container_name}' failed to start: {result.stderr.strip()}",
+                f"net-guard container '{container_name}' failed to start: {stderr_text}{hint}",
                 code="netguard_start_failed",
                 details={
                     "container_name": container_name,
                     "returncode": result.returncode,
-                    "stderr": result.stderr.strip(),
+                    "stderr": stderr_text,
                 },
             )
         self._container_images[container_name] = policy.netguard_image

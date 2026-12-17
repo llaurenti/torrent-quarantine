@@ -519,11 +519,130 @@ class TestVerifySuiteAndReadmeS21(unittest.TestCase):
                 ns = parser.parse_args(tokens[1:])
                 commands_parsed.append(ns.command)
 
-        self.assertGreaterEqual(len(commands_parsed), 9)
+        self.assertGreaterEqual(len(commands_parsed), 10)
         self.assertEqual(
             set(commands_parsed),
-            {"build", "inspect-torrent", "verify-local", "fetch", "verify", "status", "pause", "resume", "cancel"},
+            {"build", "doctor", "inspect-torrent", "verify-local", "fetch", "verify", "status", "pause", "resume", "cancel"},
         )
+
+    def test_doctor_subcommand_pass_and_fail(self) -> None:
+        from torrent_quarantine.adapters import format_doctor_report, resolve_build_context, run_doctor
+        from torrent_quarantine.domain.models import ProcessResult
+
+        class _DoctorRunner:
+            def __init__(self, *, missing_image: bool = False) -> None:
+                self.missing_image = missing_image
+
+            def run(self, argv: Sequence[str], *, timeout_s: float | None = None, cwd: Path | None = None, env=None) -> ProcessResult:
+                del timeout_s, cwd, env
+                cmd = tuple(argv)
+                if "--version" in cmd:
+                    return ProcessResult(argv=cmd, returncode=0, stdout="podman version 5.0.0\n", stderr="")
+                if "info" in cmd:
+                    return ProcessResult(argv=cmd, returncode=0, stdout="true\n", stderr="")
+                if "image" in cmd and "exists" in cmd:
+                    rc = 1 if (self.missing_image and cmd[-1].endswith("verifier:v0.1")) else 0
+                    return ProcessResult(argv=cmd, returncode=rc, stdout="", stderr="")
+                return ProcessResult(argv=cmd, returncode=0, stdout="", stderr="")
+
+            def spawn(self, argv: Sequence[str], *, cwd: Path | None = None, env=None):
+                raise AssertionError("spawn not expected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sbx = root / "agent-sandbox"
+            sbx.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(sbx, 0o755)
+
+            ok_report = run_doctor(
+                _DoctorRunner(),
+                sandbox_bin=sbx,
+                which=lambda name: f"/usr/bin/{name}" if name in {"podman", "pasta"} else None,
+                python_version=(3, 12, 0),
+            )
+            self.assertTrue(ok_report["ok"])
+            rendered = format_doctor_report(ok_report)
+            self.assertIn("[INFO] ffprobe:", rendered)
+            self.assertIn("doctor ok", rendered)
+
+            fail_report = run_doctor(
+                _DoctorRunner(missing_image=True),
+                env={"PATH": ""},
+                which=lambda _name: None,
+                python_version=(3, 12, 0),
+            )
+            self.assertFalse(fail_report["ok"])
+            rendered_fail = format_doctor_report(fail_report)
+            self.assertIn("install from https://github.com/llaurenti/agent-sandbox", rendered_fail)
+
+            # CLI doctor pass & fail envelopes
+            out_ok, err_ok = io.StringIO(), io.StringIO()
+            rc_ok = cli.main(
+                ["doctor", "--sandbox-bin", str(sbx), "--json"],
+                process_runner=_DoctorRunner(),
+                env={"PATH": "/usr/bin:/bin"},
+                stdout=out_ok,
+                stderr=err_ok,
+            )
+            # Note: host PATH may or may not have podman/pasta; test CLI wiring with explicit failing env.
+            del rc_ok
+            out_fail, err_fail = io.StringIO(), io.StringIO()
+            rc_fail = cli.main(
+                ["doctor", "--json"],
+                process_runner=_DoctorRunner(),
+                env={"PATH": ""},
+                stdout=out_fail,
+                stderr=err_fail,
+            )
+            self.assertEqual(rc_fail, 2)
+            payload = json.loads(out_fail.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "doctor_checks_failed")
+
+            # resolve_build_context extracts _images/ when not running from a git checkout.
+            fake_pkg = root / "site-packages" / "torrent_quarantine"
+            (fake_pkg / "_images" / "netguard").mkdir(parents=True)
+            (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (fake_pkg / "_images" / "netguard.Containerfile").write_text("FROM alpine:3.21\n", encoding="utf-8")
+            (fake_pkg / "_images" / "netguard" / "egress.nft").write_text("flush ruleset\n", encoding="utf-8")
+            with resolve_build_context(None, package_root=fake_pkg) as ctx:
+                self.assertTrue((ctx / "images" / "netguard.Containerfile").is_file())
+                self.assertTrue((ctx / "images" / "netguard" / "egress.nft").is_file())
+                self.assertTrue((ctx / "src" / "torrent_quarantine" / "__init__.py").is_file())
+
+    def test_missing_image_errors_include_build_hint(self) -> None:
+        from torrent_quarantine.adapters import AgentSandboxCliAdapter, PodmanNetguardAdapter
+        from torrent_quarantine.domain.errors import SandboxError
+        from torrent_quarantine.domain.models import ProcessResult
+
+        class _ImgFailRunner:
+            def run(self, argv: Sequence[str], *, timeout_s: float | None = None, cwd: Path | None = None, env=None) -> ProcessResult:
+                del timeout_s, cwd, env
+                return ProcessResult(argv=tuple(argv), returncode=125, stdout="", stderr="Error: short-name resolution enforced")
+
+            def spawn(self, argv: Sequence[str], *, cwd: Path | None = None, env=None):
+                raise AssertionError("spawn not expected")
+
+        net = PodmanNetguardAdapter(_ImgFailRunner())
+        with self.assertRaises(ContainerRuntimeError) as ctx_net:
+            net.start_netguard("tq-0123456789ab", PolicyConfig())
+        self.assertEqual(ctx_net.exception.code, "netguard_start_failed")
+        self.assertIn("torrent-quarantine build", ctx_net.exception.message)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sbx = root / "agent-sandbox"
+            sbx.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(sbx, 0o755)
+            stage_dir = root / "stage2a"
+            stage_dir.mkdir()
+            policy_toml = root / "policy.toml"
+            policy_toml.write_text('[network]\nmode = "none"\n', encoding="utf-8")
+            adapter = AgentSandboxCliAdapter(_ImgFailRunner(), sandbox_bin=sbx)
+            with self.assertRaises(SandboxError) as ctx_sbx:
+                adapter.run_stage2("tq-0123456789ab", stage_dir, policy_toml, root / "state", (), 10.0)
+            self.assertEqual(ctx_sbx.exception.code, "sandbox_up_failed")
+            self.assertIn("torrent-quarantine build", ctx_sbx.exception.message)
 
 
 if __name__ == "__main__":

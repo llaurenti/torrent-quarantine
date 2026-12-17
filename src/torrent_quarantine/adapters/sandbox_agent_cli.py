@@ -16,6 +16,7 @@ from torrent_quarantine.ports.system import ProcessRunnerPort
 
 AGENT_SANDBOX_ENV_VAR = "AGENT_SANDBOX_BIN"
 AGENT_SANDBOX_DEFAULT_NAME = "agent-sandbox"
+AGENT_SANDBOX_REPO_URL = "https://github.com/llaurenti/agent-sandbox"
 VERIFIER_PYTHON_BIN = "/usr/bin/python3"
 VERIFIER_ENTRYPOINT_PATH = "/opt/tq/verifier_entrypoint.py"
 
@@ -111,7 +112,8 @@ def discover_sandbox_binary(
         return resolved
 
     raise SandboxError(
-        "agent-sandbox binary not found via --sandbox-bin, AGENT_SANDBOX_BIN, or PATH",
+        f"agent-sandbox binary not found via --sandbox-bin, AGENT_SANDBOX_BIN, or PATH "
+        f"(install from {AGENT_SANDBOX_REPO_URL})",
         code="sandbox_binary_not_found",
         details={"env_var": AGENT_SANDBOX_ENV_VAR, "default_name": AGENT_SANDBOX_DEFAULT_NAME},
     )
@@ -271,13 +273,20 @@ class AgentSandboxCliAdapter:
                     details={"sandbox_name": sandbox_name},
                 ) from exc
             if up_result.returncode != 0:
+                stderr_text = up_result.stderr.strip()
+                lowered = stderr_text.lower()
+                hint = (
+                    " (hint: run 'torrent-quarantine build' first)"
+                    if any(tok in lowered for tok in ("image not known", "no such image", "unable to find image", "short-name resolution"))
+                    else ""
+                )
                 raise SandboxError(
-                    f"agent-sandbox up exited {up_result.returncode}: {up_result.stderr.strip()}",
+                    f"agent-sandbox up exited {up_result.returncode}: {stderr_text}{hint}",
                     code="sandbox_up_failed",
                     details={
                         "sandbox_name": sandbox_name,
                         "returncode": up_result.returncode,
-                        "stderr": up_result.stderr.strip(),
+                        "stderr": stderr_text,
                     },
                 )
 

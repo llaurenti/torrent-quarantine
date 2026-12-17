@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from torrent_quarantine.adapters.aria2_control import (
@@ -44,6 +47,7 @@ __all__ = [
     "build_downloader_rm_argv",
     "build_image_argv",
     "measure_directory_bytes",
+    "resolve_build_context",
 ]
 
 
@@ -75,6 +79,47 @@ def build_image_argv(
         image_tag,
         str(context_dir),
     ]
+
+
+@contextmanager
+def resolve_build_context(
+    repo_root: Path | None = None,
+    *,
+    package_root: Path | None = None,
+) -> Iterator[Path]:
+    """Yield a Podman build context containing ``images/`` and ``src/torrent_quarantine/``."""
+    if repo_root is not None:
+        yield repo_root
+        return
+
+    pkg_root = Path(__file__).resolve().parents[1] if package_root is None else package_root
+    checkout_root = pkg_root.parents[1]
+    if (checkout_root / "images" / "netguard.Containerfile").is_file() and (
+        checkout_root / "src" / "torrent_quarantine"
+    ).is_dir():
+        yield checkout_root
+        return
+
+    bundled_images = pkg_root / "_images"
+    if (bundled_images / "netguard.Containerfile").is_file():
+        with tempfile.TemporaryDirectory(prefix="tq-build-ctx-") as tmp:
+            ctx_root = Path(tmp)
+            shutil.copytree(
+                bundled_images,
+                ctx_root / "images",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+            src_pkg_dir = ctx_root / "src" / "torrent_quarantine"
+            src_pkg_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(
+                pkg_root,
+                src_pkg_dir,
+                ignore=shutil.ignore_patterns("_images", "__pycache__", "*.pyc"),
+            )
+            yield ctx_root
+        return
+
+    yield checkout_root
 
 
 def build_aria2_metadata_argv(
